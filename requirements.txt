@@ -1,0 +1,6 @@
+numpy
+sounddevice
+pyaudiowpatch
+qrcode
+opencv-python
+imageio-ffmpeg
