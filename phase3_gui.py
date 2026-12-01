@@ -1138,8 +1138,12 @@ class App(tk.Tk):
                      command=lambda _v: self._save_config()).pack(side="right")
             tk.Label(row, text="Vol%", font=F, bg="#181825", fg="#a6adc8").pack(side="right", padx=(0, 4))
 
-        tk.Button(self._body, text="🔊 Test Active Speakers", font=F, bg="#f9e2af", fg="#1e1e2e",
-                  relief=tk.FLAT, padx=12, pady=5, command=self._test_volumes).pack(pady=10)
+        btn_row2 = tk.Frame(self._body, bg="#1e1e2e")
+        btn_row2.pack(pady=10)
+        tk.Button(btn_row2, text="🔊 Test Active Speakers", font=F, bg="#f9e2af", fg="#1e1e2e",
+                  relief=tk.FLAT, padx=12, pady=5, command=self._test_volumes).pack(side="left", padx=6)
+        tk.Button(btn_row2, text="🗺 Room Visualizer", font=F, bg="#89b4fa", fg="#1e1e2e",
+                  relief=tk.FLAT, padx=12, pady=5, command=self._show_visualizer).pack(side="left", padx=6)
 
         nav = tk.Frame(self._body, bg="#1e1e2e")
         nav.pack(side="bottom", fill="x", pady=8)
@@ -1280,7 +1284,9 @@ class App(tk.Tk):
         self._btn_stop_met = tk.Button(row2, text="■  Stop Metronome", font=F,
                                        bg="#f38ba8", fg="#1e1e2e", relief=tk.FLAT,
                                        padx=12, pady=5, state="disabled", command=self._stop_met)
-        self._btn_stop_met.pack(side="left")
+        self._btn_stop_met.pack(side="left", padx=(0, 8))
+        tk.Button(row2, text="🗺 Room Visualizer", font=F, bg="#89b4fa", fg="#1e1e2e",
+                  relief=tk.FLAT, padx=12, pady=5, command=self._show_visualizer).pack(side="left")
 
         nav = tk.Frame(self._body, bg="#1e1e2e")
         nav.pack(side="bottom", fill="x", pady=8)
@@ -1410,6 +1416,118 @@ class App(tk.Tk):
         if hasattr(self, "_btn_met") and self._btn_met.winfo_exists():
             self._btn_met.configure(state="normal")
             self._btn_stop_met.configure(state="disabled")
+
+    def _play_single_device(self, key, on_done=None):
+        """Play a 0.45s 880 Hz tone ONLY on the specified device ('bt','lp','ext','tab','phone')."""
+        def _worker():
+            ctypes.windll.ole32.CoInitializeEx(None, 0)
+            try:
+                resolve_sd_devices()
+                tone = make_tone(880, 0.45, amp=0.65)
+                gain = self._gains_dict()[key]
+                if key in ("tab", "phone"):
+                    if self._tab_srv.client_count(key) > 0:
+                        self._log_line(f"🔊 Solo test: {key.upper()} ({int(gain*100)}%)")
+                        self._tab_srv.push_pcm(key, tone * gain)
+                        time.sleep(0.5)
+                    else:
+                        self._log_line(f"✗ {key.upper()} is not connected.")
+                else:
+                    dev_map = {"bt": BT_DEV, "lp": LAPTOP_DEV, "ext": EXT_DEV}
+                    dev = dev_map.get(key)
+                    if dev is not None:
+                        self._log_line(f"🔊 Solo test: {key.upper()} ({int(gain*100)}%)")
+                        with sd.OutputStream(device=dev, samplerate=SR, channels=2, dtype="float32") as spk:
+                            spk.write(tone * gain)
+                    else:
+                        self._log_line(f"✗ {key.upper()} device not detected.")
+            except Exception as exc:
+                self._log_line(f"  Solo test error ({key}): {exc}")
+            finally:
+                ctypes.windll.ole32.CoUninitialize()
+                if on_done:
+                    self.after(0, on_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _show_visualizer(self):
+        """Interactive 2D room layout: click any speaker to solo-test its volume."""
+        win = tk.Toplevel(self)
+        win.title("Room Speaker Visualizer — Click a Speaker to Test")
+        win.configure(bg="#11111b")
+        win.resizable(False, False)
+
+        W, H = 540, 430
+        tk.Label(win, text="Click any speaker below to test ONLY that speaker",
+                 font=("Consolas", 10, "bold"), bg="#11111b", fg="#cba6f7").pack(pady=(10, 4))
+
+        canvas = tk.Canvas(win, width=W, height=H, bg="#181825", highlightthickness=0)
+        canvas.pack(padx=14, pady=(4, 12))
+
+        # Screen & Listener landmarks
+        canvas.create_rectangle(140, 18, 400, 46, fill="#313244", outline="#89b4fa", width=2)
+        canvas.create_text(270, 32, text="SCREEN / DISPLAY", fill="#cdd6f4", font=("Consolas", 10, "bold"))
+
+        canvas.create_oval(245, 200, 295, 250, fill="#313244", outline="#f9e2af", width=2)
+        canvas.create_text(270, 225, text="YOU", fill="#f9e2af", font=("Consolas", 10, "bold"))
+
+        names = {
+            "bt": "Soundcore BT", "lp": "Laptop",
+            "ext": "Ext Wired", "tab": "Tab S7 FE", "phone": "Phone S24 FE",
+        }
+        roles = self._roles_dict()
+        gains = self._gains_dict()
+        enabled = self._enabled_dict()
+
+        # Map each role to physical room coordinates (cx, cy)
+        role_slots = {
+            "Front L/R": [(95, 130), (445, 130)],
+            "Center":    [(270, 100), (270, 155)],
+            "Rear L/R":  [(110, 345), (430, 345)],
+            "Off":       [(270, 385)],
+        }
+        # Track how many devices share a role to offset neatly
+        used_count = {r: 0 for r in role_slots}
+
+        def make_card(cx, cy, key, title, sub):
+            w, h = 148, 56
+            x1, y1, x2, y2 = cx - w // 2, cy - h // 2, cx + w // 2, cy + h // 2
+            rect = canvas.create_rectangle(x1, y1, x2, y2, fill="#313244", outline="#89b4fa", width=2)
+            t1 = canvas.create_text(cx, cy - 10, text=title, fill="#cdd6f4", font=("Consolas", 9, "bold"))
+            t2 = canvas.create_text(cx, cy + 10, text=sub, fill="#a6adc8", font=("Consolas", 8))
+
+            def on_click(_e, k=key, r=rect, lbl1=t1, lbl2=t2):
+                canvas.itemconfig(r, fill="#a6e3a1", outline="#ffffff")
+                canvas.itemconfig(lbl1, fill="#11111b")
+                canvas.itemconfig(lbl2, fill="#11111b")
+                def _reset():
+                    if canvas.winfo_exists():
+                        canvas.itemconfig(r, fill="#313244", outline="#89b4fa")
+                        canvas.itemconfig(lbl1, fill="#cdd6f4")
+                        canvas.itemconfig(lbl2, fill="#a6adc8")
+                self._play_single_device(k, on_done=_reset)
+
+            for item in (rect, t1, t2):
+                canvas.tag_bind(item, "<Button-1>", on_click)
+
+        for key in ("bt", "lp", "ext", "tab", "phone"):
+            if not enabled[key]:
+                continue
+            role = roles[key]
+            pct = int(gains[key] * 100)
+            if role in ("Front L/R", "Rear L/R") and used_count[role] == 0:
+                # Stereo pair: show Left and Right nodes for the same device
+                pts = role_slots[role]
+                side_lbls = ("L", "R")
+                for (cx, cy), s_lbl in zip(pts, side_lbls):
+                    make_card(cx, cy, key, f"{names[key]} ({s_lbl})", f"{role} | {pct}%")
+                used_count[role] += 1
+            else:
+                pts = role_slots.get(role, [(270, 385)])
+                idx = min(used_count[role], len(pts) - 1)
+                cx, cy = pts[idx]
+                make_card(cx, cy, key, names[key], f"{role} | {pct}%")
+                used_count[role] += 1
 
     def _test_volumes(self):
         def _worker():
