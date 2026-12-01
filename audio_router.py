@@ -964,19 +964,21 @@ class MetronomePlayer:
 
 STEREO_RULES = ["Upmix Center (L+R)/2", "Mirror All (L/R + Center)", "Strict (Front L/R Only)"]
 QUAD_RULES   = ["Phantom Center (FL+FR)/2", "Strict (No Center)"]
+INPUT_MODES  = ["Auto (Sticky Latch)", "Force 5.1 Discrete", "Force 4.0 Quad", "Force 2.0 Stereo"]
 
 
 class RoleRouter:
-    """Routes VB-Cable (6ch) or Loopback (2ch) with live channel detection & adaptive rules."""
+    """Routes VB-Cable (6ch) or Loopback (2ch) with sticky channel latch & manual override."""
 
     def __init__(self, active_devs_getter, delay_getter, role_getter, gains_getter,
-                 stereo_rule_getter, quad_rule_getter, input_cb, wifi_srv, log_cb):
+                 stereo_rule_getter, quad_rule_getter, input_mode_getter, input_cb, wifi_srv, log_cb):
         self.active_devs_getter = active_devs_getter
         self.delay_getter       = delay_getter
         self.role_getter        = role_getter
         self.gains_getter       = gains_getter
         self.stereo_rule_getter = stereo_rule_getter
         self.quad_rule_getter   = quad_rule_getter
+        self.input_mode_getter  = input_mode_getter
         self.input_cb           = input_cb
         self.wifi_srv           = wifi_srv
         self.log_cb             = log_cb
@@ -986,6 +988,10 @@ class RoleRouter:
         self._lock              = threading.Lock()
         self._bufs              = {}
         self._active            = False
+        self._reset_latch_flag  = False
+
+    def reset_latch(self):
+        self._reset_latch_flag = True
 
     @staticmethod
     def _extract_role(arr, in_ch, role, fmt, stereo_rule, quad_rule):
@@ -1082,7 +1088,8 @@ class RoleRouter:
             pad = int(SR * max(0.0, self.delay_getter(wid)) / 1000)
             self._bufs[wid] = np.zeros((pad, 2), dtype=np.float32)
 
-        last_seen = {"fc": 0.0, "rear": 0.0, "lfe": 0.0, "front": 0.0}
+        latched = {"fc": False, "rear": False, "lfe": False}
+        last_any_audio = [time.perf_counter()]
         last_fmt = [None]
 
         def in_cb(in_data, frame_count, _ti, _st):
@@ -1090,30 +1097,46 @@ class RoleRouter:
                 return (None, pyaudio.paComplete)
             arr = np.frombuffer(in_data, dtype=np.float32).reshape(-1, in_ch)
             now = time.perf_counter()
-            if float(np.max(np.abs(arr[:, :2]))) > 5e-4:
-                last_seen["front"] = now
-            if in_ch >= 6:
+
+            if self._reset_latch_flag:
+                latched["fc"] = latched["rear"] = latched["lfe"] = False
+                self._reset_latch_flag = False
+
+            any_audio = float(np.max(np.abs(arr))) > 5e-4
+            if any_audio:
+                last_any_audio[0] = now
+            elif (now - last_any_audio[0]) > 5.0:
+                # Reset sticky latch only after 5s of full silence (between tracks/videos)
+                latched["fc"] = latched["rear"] = latched["lfe"] = False
+
+            mode = self.input_mode_getter()
+            if mode == "Force 5.1 Discrete":
+                fmt = "5.1 Surround (Locked)"
+            elif mode == "Force 4.0 Quad":
+                fmt = "4.0 Quad (Locked)"
+            elif mode == "Force 2.0 Stereo":
+                fmt = "2.0 Stereo (Locked)"
+            elif in_ch >= 6:
+                # Upgrade-only sticky latch: never drops 5.1 -> 2.0 during quiet scenes
                 if float(np.max(np.abs(arr[:, 2]))) > 5e-4:
-                    last_seen["fc"] = now
+                    latched["fc"] = True
                 if float(np.max(np.abs(arr[:, 3]))) > 5e-4:
-                    last_seen["lfe"] = now
+                    latched["lfe"] = True
                 if float(np.max(np.abs(arr[:, 4:6]))) > 5e-4:
-                    last_seen["rear"] = now
-                has_c = (now - last_seen["fc"]) < 3.0
-                has_r = (now - last_seen["rear"]) < 3.0
-                has_l = (now - last_seen["lfe"]) < 3.0
-                if (now - last_seen["front"]) > 3.0 and not has_c and not has_r:
+                    latched["rear"] = True
+
+                if (now - last_any_audio[0]) > 5.0:
                     fmt = "Silence"
-                elif has_c and has_r:
-                    fmt = "5.1 Surround" if has_l else "5.0 Surround"
-                elif has_r and not has_c:
+                elif latched["fc"] and latched["rear"]:
+                    fmt = "5.1 Surround" if latched["lfe"] else "5.0 Surround"
+                elif latched["rear"]:
                     fmt = "4.0 Quad"
-                elif has_c and not has_r:
-                    fmt = "3.1 Surround" if has_l else "3.0 (L/R/C)"
+                elif latched["fc"]:
+                    fmt = "3.1 Surround" if latched["lfe"] else "3.0 (L/R/C)"
                 else:
                     fmt = "2.0 Stereo"
             else:
-                fmt = "2.0 Stereo" if (now - last_seen["front"]) < 3.0 else "Silence"
+                fmt = "2.0 Stereo" if any_audio or (now - last_any_audio[0]) <= 5.0 else "Silence"
 
             if fmt != last_fmt[0]:
                 last_fmt[0] = fmt
@@ -1121,8 +1144,9 @@ class RoleRouter:
 
             s_rule = self.stereo_rule_getter()
             q_rule = self.quad_rule_getter()
-            sys_sigs  = {did: self._extract_role(arr, in_ch, self.role_getter(did), fmt, s_rule, q_rule) * self.gains_getter(did) for did, _ in outs}
-            wifi_sigs = {wid: self._extract_role(arr, in_ch, self.role_getter(wid), fmt, s_rule, q_rule) * self.gains_getter(wid) for wid in wifi_ids}
+            norm_fmt = fmt.replace(" (Locked)", "")
+            sys_sigs  = {did: self._extract_role(arr, in_ch, self.role_getter(did), norm_fmt, s_rule, q_rule) * self.gains_getter(did) for did, _ in outs}
+            wifi_sigs = {wid: self._extract_role(arr, in_ch, self.role_getter(wid), norm_fmt, s_rule, q_rule) * self.gains_getter(wid) for wid in wifi_ids}
 
             wifi_send = []
             with self._lock:
@@ -1228,6 +1252,7 @@ class App(tk.Tk):
         self._is_calibrating = False
         self._stereo_rule_var = tk.StringVar(value=STEREO_RULES[0])
         self._quad_rule_var   = tk.StringVar(value=QUAD_RULES[0])
+        self._input_mode_var  = tk.StringVar(value=INPUT_MODES[0])
 
         # Dynamic device state: dev_id -> dict(id, name, kind, is_bt, enabled_var, role_var, vol_var, mute_var, delay_var)
         self._devices = {}
@@ -1647,6 +1672,12 @@ class App(tk.Tk):
         self._input_fmt_lbl = tk.Label(r_in1, text="Detected Input: Idle (Start Router to inspect)",
                                        font=("Consolas", 9, "bold"), bg="#1e1e2e", fg="#f9e2af")
         self._input_fmt_lbl.pack(side="left")
+        tk.Button(r_in1, text="↻ Reset", font=("Consolas", 8), bg="#313244", fg="#cdd6f4",
+                  relief=tk.FLAT, padx=6, command=self._reset_input_latch).pack(side="right", padx=(4, 0))
+        c_im = ttk.Combobox(r_in1, textvariable=self._input_mode_var, values=INPUT_MODES, state="readonly", width=19)
+        c_im.pack(side="right", padx=4)
+        c_im.bind("<<ComboboxSelected>>", lambda _e: self._save_config())
+        tk.Label(r_in1, text="Mode:", font=("Consolas", 9), bg="#1e1e2e", fg="#cdd6f4").pack(side="right")
 
         r_in2 = tk.Frame(in_box, bg="#1e1e2e")
         r_in2.pack(fill="x", padx=8, pady=(0, 4))
@@ -1762,6 +1793,11 @@ class App(tk.Tk):
             self._delay_entries[did].set(f"{self._devices[did]['delay_var'].get():.1f}")
 
     # ── ROUTER / METRONOME / SOLO / VISUALIZER / QR ────────────────────────────
+    def _reset_input_latch(self):
+        if self._router:
+            self._router.reset_latch()
+            self._log_line("Input latch reset — re-detecting live channels.")
+
     def _on_input_fmt(self, txt):
         def _do():
             if hasattr(self, "_input_fmt_lbl") and self._input_fmt_lbl.winfo_exists():
@@ -1778,6 +1814,7 @@ class App(tk.Tk):
             gains_getter       = self._get_gain,
             stereo_rule_getter = lambda: self._stereo_rule_var.get(),
             quad_rule_getter   = lambda: self._quad_rule_var.get(),
+            input_mode_getter  = lambda: self._input_mode_var.get(),
             input_cb           = self._on_input_fmt,
             wifi_srv           = self._wifi_srv,
             log_cb             = self._log_line,
@@ -2044,6 +2081,8 @@ class App(tk.Tk):
                 self._stereo_rule_var.set(cfg["stereo_rule"])
             if "quad_rule" in cfg:
                 self._quad_rule_var.set(cfg["quad_rule"])
+            if "input_mode" in cfg:
+                self._input_mode_var.set(cfg["input_mode"])
         except Exception:
             pass
 
@@ -2071,6 +2110,7 @@ class App(tk.Tk):
                     "sys_devices": sys_dict,
                     "stereo_rule": self._stereo_rule_var.get(),
                     "quad_rule":   self._quad_rule_var.get(),
+                    "input_mode":  self._input_mode_var.get(),
                 }, f, indent=2)
         except Exception:
             pass
