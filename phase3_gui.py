@@ -962,14 +962,22 @@ class MetronomePlayer:
         self.log_cb("■ Metronome stopped.")
 
 
-class RoleRouter:
-    """Routes VB-Cable (6ch) or Loopback (2ch) to any dynamic set of system, BT, and Wi-Fi devices."""
+STEREO_RULES = ["Upmix Center (L+R)/2", "Mirror All (L/R + Center)", "Strict (Front L/R Only)"]
+QUAD_RULES   = ["Phantom Center (FL+FR)/2", "Strict (No Center)"]
 
-    def __init__(self, active_devs_getter, delay_getter, role_getter, gains_getter, wifi_srv, log_cb):
+
+class RoleRouter:
+    """Routes VB-Cable (6ch) or Loopback (2ch) with live channel detection & adaptive rules."""
+
+    def __init__(self, active_devs_getter, delay_getter, role_getter, gains_getter,
+                 stereo_rule_getter, quad_rule_getter, input_cb, wifi_srv, log_cb):
         self.active_devs_getter = active_devs_getter
         self.delay_getter       = delay_getter
         self.role_getter        = role_getter
         self.gains_getter       = gains_getter
+        self.stereo_rule_getter = stereo_rule_getter
+        self.quad_rule_getter   = quad_rule_getter
+        self.input_cb           = input_cb
         self.wifi_srv           = wifi_srv
         self.log_cb             = log_cb
         self._running           = False
@@ -980,23 +988,39 @@ class RoleRouter:
         self._active            = False
 
     @staticmethod
-    def _extract_role(arr, in_ch, role):
+    def _extract_role(arr, in_ch, role, fmt, stereo_rule, quad_rule):
         n = len(arr)
         if role == "Off":
             return np.zeros((n, 2), dtype=np.float32)
-        if in_ch >= 6:
-            fl, fr, fc, _lfe, bl, br = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4], arr[:, 5]
+        fl = arr[:, 0]
+        fr = arr[:, 1]
+
+        # 2.0 Stereo behavior (either native 2ch or 6ch stream with only FL/FR active)
+        if fmt == "2.0 Stereo" or in_ch < 6:
             if role == "Front L/R":
                 return np.column_stack([fl, fr])
             if role == "Center":
-                return np.column_stack([fc, fc])
+                if stereo_rule in ("Upmix Center (L+R)/2", "Mirror All (L/R + Center)"):
+                    m = 0.5 * (fl + fr)
+                    return np.column_stack([m, m])
+                return np.zeros((n, 2), dtype=np.float32)
             if role == "Rear L/R":
-                return np.column_stack([bl, br])
-        else:
-            if role == "Center":
-                m = 0.5 * (arr[:, 0] + arr[:, 1])
+                if stereo_rule == "Mirror All (L/R + Center)":
+                    return np.column_stack([fl, fr])
+                return np.zeros((n, 2), dtype=np.float32)
+            return np.zeros((n, 2), dtype=np.float32)
+
+        # Multi-channel (6ch)
+        fc, bl, br = arr[:, 2], arr[:, 4], arr[:, 5]
+        if role == "Front L/R":
+            return np.column_stack([fl, fr])
+        if role == "Rear L/R":
+            return np.column_stack([bl, br])
+        if role == "Center":
+            if fmt == "4.0 Quad" and quad_rule == "Phantom Center (FL+FR)/2":
+                m = 0.5 * (fl + fr)
                 return np.column_stack([m, m])
-            return arr[:, :2].copy()
+            return np.column_stack([fc, fc])
         return np.zeros((n, 2), dtype=np.float32)
 
     def start(self):
@@ -1058,13 +1082,47 @@ class RoleRouter:
             pad = int(SR * max(0.0, self.delay_getter(wid)) / 1000)
             self._bufs[wid] = np.zeros((pad, 2), dtype=np.float32)
 
+        last_seen = {"fc": 0.0, "rear": 0.0, "lfe": 0.0, "front": 0.0}
+        last_fmt = [None]
+
         def in_cb(in_data, frame_count, _ti, _st):
             if not self._running:
                 return (None, pyaudio.paComplete)
             arr = np.frombuffer(in_data, dtype=np.float32).reshape(-1, in_ch)
+            now = time.perf_counter()
+            if float(np.max(np.abs(arr[:, :2]))) > 5e-4:
+                last_seen["front"] = now
+            if in_ch >= 6:
+                if float(np.max(np.abs(arr[:, 2]))) > 5e-4:
+                    last_seen["fc"] = now
+                if float(np.max(np.abs(arr[:, 3]))) > 5e-4:
+                    last_seen["lfe"] = now
+                if float(np.max(np.abs(arr[:, 4:6]))) > 5e-4:
+                    last_seen["rear"] = now
+                has_c = (now - last_seen["fc"]) < 3.0
+                has_r = (now - last_seen["rear"]) < 3.0
+                has_l = (now - last_seen["lfe"]) < 3.0
+                if (now - last_seen["front"]) > 3.0 and not has_c and not has_r:
+                    fmt = "Silence"
+                elif has_c and has_r:
+                    fmt = "5.1 Surround" if has_l else "5.0 Surround"
+                elif has_r and not has_c:
+                    fmt = "4.0 Quad"
+                elif has_c and not has_r:
+                    fmt = "3.1 Surround" if has_l else "3.0 (L/R/C)"
+                else:
+                    fmt = "2.0 Stereo"
+            else:
+                fmt = "2.0 Stereo" if (now - last_seen["front"]) < 3.0 else "Silence"
 
-            sys_sigs  = {did: self._extract_role(arr, in_ch, self.role_getter(did)) * self.gains_getter(did) for did, _ in outs}
-            wifi_sigs = {wid: self._extract_role(arr, in_ch, self.role_getter(wid)) * self.gains_getter(wid) for wid in wifi_ids}
+            if fmt != last_fmt[0]:
+                last_fmt[0] = fmt
+                self.input_cb(f"{in_ch}ch | {fmt}")
+
+            s_rule = self.stereo_rule_getter()
+            q_rule = self.quad_rule_getter()
+            sys_sigs  = {did: self._extract_role(arr, in_ch, self.role_getter(did), fmt, s_rule, q_rule) * self.gains_getter(did) for did, _ in outs}
+            wifi_sigs = {wid: self._extract_role(arr, in_ch, self.role_getter(wid), fmt, s_rule, q_rule) * self.gains_getter(wid) for wid in wifi_ids}
 
             wifi_send = []
             with self._lock:
@@ -1168,6 +1226,8 @@ class App(tk.Tk):
         self._metronome  = None
         self._router     = None
         self._is_calibrating = False
+        self._stereo_rule_var = tk.StringVar(value=STEREO_RULES[0])
+        self._quad_rule_var   = tk.StringVar(value=QUAD_RULES[0])
 
         # Dynamic device state: dev_id -> dict(id, name, kind, is_bt, enabled_var, role_var, vol_var, mute_var, delay_var)
         self._devices = {}
@@ -1575,7 +1635,29 @@ class App(tk.Tk):
         F = ("Consolas", 10)
         HF = ("Consolas", 11, "bold")
         tk.Label(self._body, text="Audio Router — Live Mixer & Exact Sync Delays",
-                 font=HF, bg="#1e1e2e", fg="#89b4fa").pack(anchor="w", pady=(2, 6))
+                 font=HF, bg="#1e1e2e", fg="#89b4fa").pack(anchor="w", pady=(2, 4))
+
+        # Live Input Format + Adaptive Rules bar
+        in_box = tk.LabelFrame(self._body, text=" Live Input Detector & Adaptive Routing Rules ",
+                               font=("Consolas", 9, "bold"), bg="#1e1e2e", fg="#94e2d5", bd=1, relief=tk.GROOVE)
+        in_box.pack(fill="x", pady=(0, 4))
+
+        r_in1 = tk.Frame(in_box, bg="#1e1e2e")
+        r_in1.pack(fill="x", padx=8, pady=2)
+        self._input_fmt_lbl = tk.Label(r_in1, text="Detected Input: Idle (Start Router to inspect)",
+                                       font=("Consolas", 9, "bold"), bg="#1e1e2e", fg="#f9e2af")
+        self._input_fmt_lbl.pack(side="left")
+
+        r_in2 = tk.Frame(in_box, bg="#1e1e2e")
+        r_in2.pack(fill="x", padx=8, pady=(0, 4))
+        tk.Label(r_in2, text="On 2.0:", font=("Consolas", 9), bg="#1e1e2e", fg="#cdd6f4").pack(side="left")
+        c_st = ttk.Combobox(r_in2, textvariable=self._stereo_rule_var, values=STEREO_RULES, state="readonly", width=23)
+        c_st.pack(side="left", padx=(4, 10))
+        c_st.bind("<<ComboboxSelected>>", lambda _e: self._save_config())
+        tk.Label(r_in2, text="On 4.0:", font=("Consolas", 9), bg="#1e1e2e", fg="#cdd6f4").pack(side="left")
+        c_qd = ttk.Combobox(r_in2, textvariable=self._quad_rule_var, values=QUAD_RULES, state="readonly", width=23)
+        c_qd.pack(side="left", padx=4)
+        c_qd.bind("<<ComboboxSelected>>", lambda _e: self._save_config())
 
         # Scrollable/compact active device mixer + delay controls
         mix_box = tk.LabelFrame(self._body, text=" Active Speakers (Live Volume, Mute & Sync Delay ms) ",
@@ -1680,6 +1762,12 @@ class App(tk.Tk):
             self._delay_entries[did].set(f"{self._devices[did]['delay_var'].get():.1f}")
 
     # ── ROUTER / METRONOME / SOLO / VISUALIZER / QR ────────────────────────────
+    def _on_input_fmt(self, txt):
+        def _do():
+            if hasattr(self, "_input_fmt_lbl") and self._input_fmt_lbl.winfo_exists():
+                self._input_fmt_lbl.configure(text=f"Detected Input: {txt}", fg="#a6e3a1")
+        self.after(0, _do)
+
     def _start_router(self):
         self._stop_met()
         self._stop_router()
@@ -1688,6 +1776,9 @@ class App(tk.Tk):
             delay_getter       = self._get_delay,
             role_getter        = self._get_role,
             gains_getter       = self._get_gain,
+            stereo_rule_getter = lambda: self._stereo_rule_var.get(),
+            quad_rule_getter   = lambda: self._quad_rule_var.get(),
+            input_cb           = self._on_input_fmt,
             wifi_srv           = self._wifi_srv,
             log_cb             = self._log_line,
         )
@@ -1900,6 +1991,10 @@ class App(tk.Tk):
                     d["vol_var"].set(float(scfg.get("vol", 100.0)))
                     d["mute_var"].set(bool(scfg.get("muted", False)))
                     d["delay_var"].set(float(scfg.get("delay_ms", d["delay_var"].get())))
+            if "stereo_rule" in cfg:
+                self._stereo_rule_var.set(cfg["stereo_rule"])
+            if "quad_rule" in cfg:
+                self._quad_rule_var.set(cfg["quad_rule"])
         except Exception:
             pass
 
@@ -1922,7 +2017,12 @@ class App(tk.Tk):
                 else:
                     sys_dict[d["id"]] = entry
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump({"wifi_devices": wifi_list, "sys_devices": sys_dict}, f, indent=2)
+                json.dump({
+                    "wifi_devices": wifi_list,
+                    "sys_devices": sys_dict,
+                    "stereo_rule": self._stereo_rule_var.get(),
+                    "quad_rule":   self._quad_rule_var.get(),
+                }, f, indent=2)
         except Exception:
             pass
 
