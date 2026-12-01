@@ -200,10 +200,11 @@ class Calibrator:
 
 
 class TabletCalibrator:
-    """10-ping Wi-Fi Tablet calibrator via TabletCenterServer + laptop mic."""
+    """10-ping Wi-Fi calibrator for a specific wireless device ('tab' or 'phone')."""
 
-    def __init__(self, tab_srv, progress_cb, done_cb, log_cb):
+    def __init__(self, tab_srv, dev_id, progress_cb, done_cb, log_cb):
         self.tab_srv     = tab_srv
+        self.dev_id      = dev_id
         self.progress_cb = progress_cb
         self.done_cb     = done_cb
         self.log_cb      = log_cb
@@ -216,13 +217,14 @@ class TabletCalibrator:
         ctypes.windll.ole32.CoInitializeEx(None, 0)
         try:
             resolve_sd_devices()
-            if self.tab_srv.client_count() == 0 or MIC_DEV is None:
-                self.log_cb("✗ Tablet not connected or Mic missing.")
+            if self.tab_srv.client_count(self.dev_id) == 0 or MIC_DEV is None:
+                self.log_cb(f"✗ {self.dev_id.title()} not connected or Mic missing.")
                 self.done_cb(0.0)
                 return
 
             delays  = []
             ping_1d = make_tone(PING_FREQ, PING_DUR, channels=1)[:, 0]
+            ping_st = np.column_stack([ping_1d, ping_1d])
             frames  = []
             lock    = threading.Lock()
 
@@ -235,12 +237,12 @@ class TabletCalibrator:
                                     channels=2, dtype="float32", callback=mic_cb):
                     time.sleep(PRE_DELAY)
                     for i in range(N_PINGS):
-                        if self._stop or self.tab_srv.client_count() == 0:
+                        if self._stop or self.tab_srv.client_count(self.dev_id) == 0:
                             break
-                        self.log_cb(f"Tab Ping {i+1}/{N_PINGS} ...")
+                        self.log_cb(f"{self.dev_id.title()} Ping {i+1}/{N_PINGS} ...")
                         with lock:
                             fire_sample = sum(len(f) for f in frames)
-                        self.tab_srv.push_pcm(ping_1d)
+                        self.tab_srv.push_pcm(self.dev_id, ping_st)
                         time.sleep(LISTEN_DUR + 0.15)
                         with lock:
                             mono = np.concatenate(frames, axis=0)[:, 0]
@@ -249,7 +251,7 @@ class TabletCalibrator:
                             continue
                         peak = Calibrator._safe_peak(post)
                         if peak < NOISE_FLOOR:
-                            self.log_cb(f"  Tab Ping {i+1}: below noise floor — skipped")
+                            self.log_cb(f"  {self.dev_id.title()} Ping {i+1}: below noise floor — skipped")
                             continue
                         clamped = np.clip(post, -1.0, 1.0)
                         clamped[~np.isfinite(clamped)] = 0.0
@@ -258,17 +260,17 @@ class TabletCalibrator:
                         raw_ms   = peak_idx / SR * 1000
                         net_ms   = max(0.0, raw_ms - SYSTEM_OFFSET_MS)
                         delays.append(net_ms)
-                        self.log_cb(f"  Tab Ping {i+1}: raw {raw_ms:.1f} ms → net {net_ms:.1f} ms")
+                        self.log_cb(f"  {self.dev_id.title()} Ping {i+1}: raw {raw_ms:.1f} ms → net {net_ms:.1f} ms")
                         self.progress_cb(i + 1, net_ms)
             except Exception as exc:
-                self.log_cb(f"  Tab calibration error: {exc}")
+                self.log_cb(f"  {self.dev_id.title()} calibration error: {exc}")
 
             if delays:
                 med = float(np.median(delays))
-                self.log_cb(f"✓ Wi-Fi Tab Calibration done: {med:.1f} ms")
+                self.log_cb(f"✓ Wi-Fi {self.dev_id.title()} Calibration done: {med:.1f} ms")
                 self.done_cb(med)
             else:
-                self.log_cb("✗ Wi-Fi Tab Calibration failed.")
+                self.log_cb(f"✗ Wi-Fi {self.dev_id.title()} Calibration failed.")
                 self.done_cb(0.0)
         finally:
             ctypes.windll.ole32.CoUninitialize()
@@ -281,11 +283,13 @@ TABLET_HTML = """<!DOCTYPE html>
 <html>
 <head>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Tab Center Speaker</title>
+<title>Wi-Fi Surround Speaker</title>
 <style>
   body { background:#11111b; color:#cdd6f4; font-family:system-ui,sans-serif;
          display:flex; flex-direction:column; align-items:center; justify-content:center;
          height:100vh; margin:0; text-align:center; }
+  select { background:#313244; color:#cdd6f4; border:none; border-radius:10px;
+           padding:12px 20px; font-size:18px; margin-bottom:18px; }
   button { background:#89b4fa; color:#11111b; border:none; border-radius:16px;
            padding:22px 40px; font-size:22px; font-weight:700; cursor:pointer; }
   button.on { background:#a6e3a1; }
@@ -294,15 +298,20 @@ TABLET_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h2>Center Channel Receiver (48 kHz)</h2>
-  <button id="btn" onclick="toggle()">Tap to Connect Center Speaker</button>
-  <div id="st">Idle — tap button to start</div>
+  <h2>Wi-Fi Stereo Receiver (48 kHz)</h2>
+  <select id="dev">
+    <option value="tab">Device: Tablet (Tab S7 FE)</option>
+    <option value="phone">Device: Phone (S24 FE)</option>
+  </select>
+  <button id="btn" onclick="toggle()">Tap to Connect Speaker</button>
+  <div id="st">Idle — pick device & tap connect</div>
   <div id="dbg">Packets: 0</div>
   <audio id="bgAudio" loop playsinline style="display:none"></audio>
 <script>
 const SILENT_WAV = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 let ctx = null, ws = null, nextTime = 0, wantRun = false, pktCount = 0, reconnTimer = null;
 const audioEl = document.getElementById('bgAudio');
+const devSel = document.getElementById('dev');
 
 document.addEventListener('visibilitychange', () => {
   if (wantRun && ctx && ctx.state === 'suspended') ctx.resume();
@@ -312,26 +321,30 @@ document.addEventListener('visibilitychange', () => {
 function connectWS() {
   if (!wantRun) return;
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  ws = new WebSocket(proto + '//' + location.host + '/ws');
+  ws = new WebSocket(proto + '//' + location.host + '/ws?dev=' + devSel.value);
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => {
     if (ctx) nextTime = ctx.currentTime + 0.05;
     document.getElementById('btn').classList.add('on');
     document.getElementById('btn').textContent = 'Connected (Tap to Stop)';
-    document.getElementById('st').textContent = 'Streaming @ 48 kHz (Screen-off OK)';
+    document.getElementById('st').textContent = 'Streaming [' + devSel.value.toUpperCase() + '] @ 48 kHz';
   };
   ws.onmessage = (ev) => {
     if (!ctx || !wantRun) return;
     if (ctx.state === 'suspended') ctx.resume();
     pktCount++;
     const i16 = new Int16Array(ev.data);
-    const buf = ctx.createBuffer(1, i16.length, 48000);
-    const ch = buf.getChannelData(0);
+    const frames = i16.length / 2;
+    const buf = ctx.createBuffer(2, frames, 48000);
+    const chL = buf.getChannelData(0);
+    const chR = buf.getChannelData(1);
     let peak = 0;
-    for (let i = 0; i < i16.length; i++) {
-      const v = i16[i] / 32768.0;
-      ch[i] = v;
-      if (Math.abs(v) > peak) peak = Math.abs(v);
+    for (let i = 0; i < frames; i++) {
+      const l = i16[i * 2] / 32768.0;
+      const r = i16[i * 2 + 1] / 32768.0;
+      chL[i] = l; chR[i] = r;
+      if (Math.abs(l) > peak) peak = Math.abs(l);
+      if (Math.abs(r) > peak) peak = Math.abs(r);
     }
     if (pktCount % 15 === 1) {
       document.getElementById('dbg').textContent = `Packets: ${pktCount} | Level: ${(peak*100).toFixed(0)}%`;
@@ -357,6 +370,7 @@ function connectWS() {
 function toggle() {
   if (wantRun) { stop(); return; }
   wantRun = true;
+  devSel.disabled = true;
   ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
   if (ctx.state === 'suspended') ctx.resume();
   audioEl.src = SILENT_WAV;
@@ -364,7 +378,7 @@ function toggle() {
   audioEl.play().catch(()=>{});
   if ('mediaSession' in navigator) {
     navigator.mediaSession.metadata = new MediaMetadata({
-      title: 'Center Channel Speaker',
+      title: 'Wi-Fi Surround Speaker (' + devSel.value.toUpperCase() + ')',
       artist: 'Multi-Channel Auto-Sync Router',
     });
     navigator.mediaSession.playbackState = 'playing';
@@ -376,13 +390,14 @@ function toggle() {
 }
 function stop() {
   wantRun = false;
+  devSel.disabled = false;
   if (reconnTimer) { clearTimeout(reconnTimer); reconnTimer = null; }
   if (ws) { try { ws.close(); } catch(e){} ws = null; }
   if (ctx) { try { ctx.close(); } catch(e){} ctx = null; }
   audioEl.pause();
   if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'none';
   document.getElementById('btn').classList.remove('on');
-  document.getElementById('btn').textContent = 'Tap to Connect Center Speaker';
+  document.getElementById('btn').textContent = 'Tap to Connect Speaker';
   document.getElementById('st').textContent = 'Disconnected';
 }
 </script>
@@ -402,9 +417,11 @@ class TabletCenterServer:
         self._clients  = []
         self._lock     = threading.Lock()
 
-    def client_count(self):
+    def client_count(self, dev_id=None):
         with self._lock:
-            return len(self._clients)
+            if dev_id is None:
+                return len(self._clients)
+            return sum(1 for d, _c, _q in self._clients if d == dev_id)
 
     def start(self):
         if self._running:
@@ -431,7 +448,7 @@ class TabletCenterServer:
                 pass
             self._srv = None
         with self._lock:
-            for c, q in self._clients:
+            for _d, c, q in self._clients:
                 try:
                     q.put_nowait(None)
                     c.close()
@@ -466,6 +483,8 @@ class TabletCenterServer:
                     headers[k.strip().lower()] = v.strip()
 
             if headers.get("upgrade", "").lower() == "websocket" and "sec-websocket-key" in headers:
+                req_path = lines[0].split(" ")[1] if len(lines[0].split(" ")) > 1 else ""
+                dev_id = "phone" if "dev=phone" in req_path else "tab"
                 key = headers["sec-websocket-key"]
                 accept = base64.b64encode(
                     hashlib.sha1((key + self.WS_GUID).encode("utf-8")).digest()
@@ -480,9 +499,9 @@ class TabletCenterServer:
                 conn.settimeout(3.0)
                 q = queue.Queue(maxsize=40)
                 with self._lock:
-                    self._clients.append((conn, q))
+                    self._clients.append((dev_id, conn, q))
                     cnt = len(self._clients)
-                self.log_cb(f"📱 Tablet connected from {addr[0]}")
+                self.log_cb(f"📱 {dev_id.upper()} connected from {addr[0]}")
                 self.status_cb(cnt)
 
                 def sender():
@@ -535,24 +554,26 @@ class TabletCenterServer:
                 except Exception:
                     pass
             with self._lock:
-                removed = [e for e in self._clients if e[0] is conn]
+                removed = [e for e in self._clients if e[1] is conn]
                 for e in removed:
                     self._clients.remove(e)
                 cnt = len(self._clients)
             if removed:
-                self.log_cb("📱 Tablet disconnected.")
+                self.log_cb(f"📱 {removed[0][0].upper()} disconnected.")
                 self.status_cb(cnt)
             try:
                 conn.close()
             except Exception:
                 pass
 
-    def push_pcm(self, mono_float32):
+    def push_pcm(self, dev_id, stereo_float32):
         with self._lock:
-            if not self._clients:
-                return
-            clients = list(self._clients)
-        pcm = np.clip(mono_float32 * 32767.0, -32768, 32767).astype(np.int16).tobytes()
+            targets = [q for d, _c, q in self._clients if d == dev_id]
+        if not targets:
+            return
+        if stereo_float32.ndim == 1:
+            stereo_float32 = np.column_stack([stereo_float32, stereo_float32])
+        pcm = np.clip(stereo_float32 * 32767.0, -32768, 32767).astype(np.int16).tobytes()
         n = len(pcm)
         if n < 126:
             header = struct.pack("!BB", 0x82, n)
@@ -561,7 +582,7 @@ class TabletCenterServer:
         else:
             header = struct.pack("!BBQ", 0x82, 127, n)
         frame = header + pcm
-        for _conn, q in clients:
+        for q in targets:
             try:
                 q.put_nowait(frame)
             except queue.Full:
@@ -578,15 +599,16 @@ class TabletCenterServer:
 class MetronomePlayer:
     """Barrier-synchronized metronome across all selected active devices."""
 
-    def __init__(self, delay_getter, tab_delay_getter, gains_getter, enabled_getter, tab_srv, log_cb):
-        self.delay_getter     = delay_getter
-        self.tab_delay_getter = tab_delay_getter
-        self.gains_getter     = gains_getter
-        self.enabled_getter   = enabled_getter
-        self.tab_srv          = tab_srv
-        self.log_cb           = log_cb
-        self._running         = False
-        self._barrier         = None
+    def __init__(self, delay_getter, tab_delay_getter, phone_delay_getter, gains_getter, enabled_getter, tab_srv, log_cb):
+        self.delay_getter       = delay_getter
+        self.tab_delay_getter   = tab_delay_getter
+        self.phone_delay_getter = phone_delay_getter
+        self.gains_getter       = gains_getter
+        self.enabled_getter     = enabled_getter
+        self.tab_srv            = tab_srv
+        self.log_cb             = log_cb
+        self._running           = False
+        self._barrier           = None
 
     def start(self):
         resolve_sd_devices()
@@ -599,8 +621,13 @@ class MetronomePlayer:
         if enabled.get("ext") and EXT_DEV is not None:
             targets.append(("Ext", EXT_DEV, True, lambda: self.gains_getter()["ext"]))
 
-        use_tab = bool(enabled.get("tab") and self.tab_srv and self.tab_srv.client_count() > 0)
-        n = len(targets) + (1 if use_tab else 0)
+        wifi_devs = []
+        if enabled.get("tab") and self.tab_srv and self.tab_srv.client_count("tab") > 0:
+            wifi_devs.append(("tab", self.tab_delay_getter))
+        if enabled.get("phone") and self.tab_srv and self.tab_srv.client_count("phone") > 0:
+            wifi_devs.append(("phone", self.phone_delay_getter))
+
+        n = len(targets) + len(wifi_devs)
         if n == 0:
             self.log_cb("✗ No active playback devices selected.")
             return False
@@ -609,8 +636,8 @@ class MetronomePlayer:
         self._barrier = threading.Barrier(n)
         for name, dev, is_delayed, g_fn in targets:
             threading.Thread(target=self._loop, args=(name, dev, is_delayed, g_fn), daemon=True).start()
-        if use_tab:
-            threading.Thread(target=self._tab_loop, daemon=True).start()
+        for dev_id, d_fn in wifi_devs:
+            threading.Thread(target=self._wifi_loop, args=(dev_id, d_fn), daemon=True).start()
         self.log_cb(f"▶ Metronome running on {n} device(s).")
         return True
 
@@ -647,20 +674,20 @@ class MetronomePlayer:
         finally:
             ctypes.windll.ole32.CoUninitialize()
 
-    def _tab_loop(self):
-        base_tick = make_tone(MET_FREQ, MET_DUR, channels=1)[:, 0]
+    def _wifi_loop(self, dev_id, delay_fn):
+        base_tick = make_tone(MET_FREQ, MET_DUR, channels=2)
         try:
             while self._running:
                 total_delay_s = max(0.0, self.delay_getter()) / 1000.0
-                tab_delay_s   = max(0.0, self.tab_delay_getter()) / 1000.0
+                w_delay_s     = max(0.0, delay_fn()) / 1000.0
                 cycle_s       = max(MET_INTERVAL, total_delay_s + MET_DUR + 0.15)
                 self._barrier.wait()
                 t0 = time.perf_counter()
-                if tab_delay_s > 0:
-                    time.sleep(tab_delay_s)
+                if w_delay_s > 0:
+                    time.sleep(w_delay_s)
                 if not self._running:
                     break
-                self.tab_srv.push_pcm(base_tick * self.gains_getter()["tab"])
+                self.tab_srv.push_pcm(dev_id, base_tick * self.gains_getter()[dev_id])
                 rem = cycle_s - (time.perf_counter() - t0)
                 if rem > 0:
                     time.sleep(rem)
@@ -675,21 +702,22 @@ class RoleRouter:
     and applies exact wired / tablet delay buffers.
     """
 
-    def __init__(self, delay_getter, tab_delay_getter, roles_getter, gains_getter, enabled_getter, tab_srv, log_cb):
-        self.delay_getter     = delay_getter
-        self.tab_delay_getter = tab_delay_getter
-        self.roles_getter     = roles_getter
-        self.gains_getter     = gains_getter
-        self.enabled_getter   = enabled_getter
-        self.tab_srv          = tab_srv
-        self.log_cb           = log_cb
-        self._running         = False
-        self._pa              = None
-        self._streams         = []
-        self._lock            = threading.Lock()
-        self._bufs            = {"bt": np.zeros((0, 2), np.float32), "lp": np.zeros((0, 2), np.float32), "ext": np.zeros((0, 2), np.float32)}
-        self._tab_buf         = np.zeros(0, dtype=np.float32)
-        self._active          = False
+    def __init__(self, delay_getter, tab_delay_getter, phone_delay_getter, roles_getter, gains_getter, enabled_getter, tab_srv, log_cb):
+        self.delay_getter       = delay_getter
+        self.tab_delay_getter   = tab_delay_getter
+        self.phone_delay_getter = phone_delay_getter
+        self.roles_getter       = roles_getter
+        self.gains_getter       = gains_getter
+        self.enabled_getter     = enabled_getter
+        self.tab_srv            = tab_srv
+        self.log_cb             = log_cb
+        self._running           = False
+        self._pa                = None
+        self._streams           = []
+        self._lock              = threading.Lock()
+        self._bufs              = {"bt": np.zeros((0, 2), np.float32), "lp": np.zeros((0, 2), np.float32), "ext": np.zeros((0, 2), np.float32)}
+        self._wifi_bufs         = {"tab": np.zeros((0, 2), np.float32), "phone": np.zeros((0, 2), np.float32)}
+        self._active            = False
 
     @staticmethod
     def _extract_role(arr, in_ch, role):
@@ -760,7 +788,10 @@ class RoleRouter:
             "lp":  np.zeros((delay_f + bt_jitter, 2), dtype=np.float32),
             "ext": np.zeros((delay_f + bt_jitter, 2), dtype=np.float32),
         }
-        self._tab_buf = np.zeros(int(SR * max(0.0, self.tab_delay_getter()) / 1000), dtype=np.float32)
+        self._wifi_bufs = {
+            "tab":   np.zeros((int(SR * max(0.0, self.tab_delay_getter()) / 1000), 2), dtype=np.float32),
+            "phone": np.zeros((int(SR * max(0.0, self.phone_delay_getter()) / 1000), 2), dtype=np.float32),
+        }
 
         def in_cb(in_data, frame_count, time_info, status):
             if not self._running:
@@ -769,19 +800,25 @@ class RoleRouter:
             roles = self.roles_getter()
             gains = self.gains_getter()
 
-            bt_sig  = self._extract_role(arr, in_ch, roles["bt"])  * gains["bt"]
-            lp_sig  = self._extract_role(arr, in_ch, roles["lp"])  * gains["lp"]
-            ext_sig = self._extract_role(arr, in_ch, roles["ext"]) * gains["ext"]
-            tab_sig = self._extract_role(arr, in_ch, roles["tab"])[:, 0] * gains["tab"]
+            bt_sig    = self._extract_role(arr, in_ch, roles["bt"])    * gains["bt"]
+            lp_sig    = self._extract_role(arr, in_ch, roles["lp"])    * gains["lp"]
+            ext_sig   = self._extract_role(arr, in_ch, roles["ext"])   * gains["ext"]
+            tab_sig   = self._extract_role(arr, in_ch, roles["tab"])   * gains["tab"]
+            phone_sig = self._extract_role(arr, in_ch, roles["phone"]) * gains["phone"]
 
+            wifi_chunks = {}
             with self._lock:
                 target = int(SR * max(0.0, self.delay_getter()) / 1000)
-                tab_pad = int(SR * max(0.0, self.tab_delay_getter()) / 1000)
+                w_pads = {
+                    "tab":   int(SR * max(0.0, self.tab_delay_getter()) / 1000),
+                    "phone": int(SR * max(0.0, self.phone_delay_getter()) / 1000),
+                }
                 if not self._active:
                     self._bufs["bt"]  = np.zeros((bt_jitter, 2), dtype=np.float32)
                     self._bufs["lp"]  = np.zeros((target + bt_jitter, 2), dtype=np.float32)
                     self._bufs["ext"] = np.zeros((target + bt_jitter, 2), dtype=np.float32)
-                    self._tab_buf     = np.zeros(tab_pad, dtype=np.float32)
+                    for wk in ("tab", "phone"):
+                        self._wifi_bufs[wk] = np.zeros((w_pads[wk], 2), dtype=np.float32)
                     self._active = True
 
                 self._bufs["bt"]  = np.vstack([self._bufs["bt"], bt_sig])
@@ -794,17 +831,18 @@ class RoleRouter:
                     if len(self._bufs[k]) > target + SR // 2:
                         self._bufs[k] = self._bufs[k][-(target + frame_count):]
 
-                tab_chunk = None
-                if enabled.get("tab") and self.tab_srv and self.tab_srv.client_count() > 0:
-                    self._tab_buf = np.concatenate([self._tab_buf, tab_sig])
-                    if len(self._tab_buf) >= tab_pad + frame_count:
-                        tab_chunk = self._tab_buf[:frame_count]
-                        self._tab_buf = self._tab_buf[frame_count:]
-                    if len(self._tab_buf) > tab_pad + SR // 2:
-                        self._tab_buf = self._tab_buf[-(tab_pad + frame_count):]
+                for wk, wsig in (("tab", tab_sig), ("phone", phone_sig)):
+                    if enabled.get(wk) and self.tab_srv and self.tab_srv.client_count(wk) > 0:
+                        self._wifi_bufs[wk] = np.vstack([self._wifi_bufs[wk], wsig])
+                        pad = w_pads[wk]
+                        if len(self._wifi_bufs[wk]) >= pad + frame_count:
+                            wifi_chunks[wk] = self._wifi_bufs[wk][:frame_count]
+                            self._wifi_bufs[wk] = self._wifi_bufs[wk][frame_count:]
+                        if len(self._wifi_bufs[wk]) > pad + SR // 2:
+                            self._wifi_bufs[wk] = self._wifi_bufs[wk][-(pad + frame_count):]
 
-            if tab_chunk is not None:
-                self.tab_srv.push_pcm(tab_chunk)
+            for wk, chunk in wifi_chunks.items():
+                self.tab_srv.push_pcm(wk, chunk)
             return (None, pyaudio.paContinue)
 
         def make_out(key):
@@ -890,27 +928,31 @@ class App(tk.Tk):
         self._metronome  = None
         self._bridge     = None
 
-        self._delay_ms     = 250.0
-        self._tab_delay_ms = 160.0
+        self._delay_ms       = 250.0
+        self._tab_delay_ms   = 160.0
+        self._phone_delay_ms = 160.0
 
         self._dev_count_var = tk.IntVar(value=3)
         self._use_vars = {
-            "bt":  tk.BooleanVar(value=True),
-            "lp":  tk.BooleanVar(value=True),
-            "ext": tk.BooleanVar(value=False),
-            "tab": tk.BooleanVar(value=True),
+            "bt":    tk.BooleanVar(value=True),
+            "lp":    tk.BooleanVar(value=True),
+            "ext":   tk.BooleanVar(value=False),
+            "tab":   tk.BooleanVar(value=True),
+            "phone": tk.BooleanVar(value=False),
         }
         self._role_vars = {
-            "bt":  tk.StringVar(value="Front L/R"),
-            "lp":  tk.StringVar(value="Center"),
-            "ext": tk.StringVar(value="Center"),
-            "tab": tk.StringVar(value="Center"),
+            "bt":    tk.StringVar(value="Front L/R"),
+            "lp":    tk.StringVar(value="Off"),
+            "ext":   tk.StringVar(value="Center"),
+            "tab":   tk.StringVar(value="Rear L/R"),
+            "phone": tk.StringVar(value="Center"),
         }
         self._gain_vars = {
-            "bt":  tk.DoubleVar(value=100.0),
-            "lp":  tk.DoubleVar(value=100.0),
-            "ext": tk.DoubleVar(value=100.0),
-            "tab": tk.DoubleVar(value=100.0),
+            "bt":    tk.DoubleVar(value=100.0),
+            "lp":    tk.DoubleVar(value=100.0),
+            "ext":   tk.DoubleVar(value=100.0),
+            "tab":   tk.DoubleVar(value=100.0),
+            "phone": tk.DoubleVar(value=100.0),
         }
 
         self._tab_srv = TabletCenterServer(
@@ -959,12 +1001,16 @@ class App(tk.Tk):
             self._log.configure(state="disabled")
         self.after(0, _do)
 
-    def _on_tab_status(self, count):
+    def _on_tab_status(self, _count):
         def _do():
-            if hasattr(self, "_tab_status_lbl") and self._tab_status_lbl.winfo_exists():
-                txt = f"● Connected ({count})" if count else "○ Not connected"
-                clr = "#a6e3a1" if count else "#f38ba8"
-                self._tab_status_lbl.configure(text=txt, fg=clr)
+            for key, lbl_attr in (("tab", "_tab_status_lbl"), ("phone", "_phone_status_lbl")):
+                lbl = getattr(self, lbl_attr, None)
+                if lbl is not None and lbl.winfo_exists():
+                    c = self._tab_srv.client_count(key)
+                    lbl.configure(
+                        text=f"● Connected ({c})" if c else "○ Not connected",
+                        fg="#a6e3a1" if c else "#f38ba8",
+                    )
         self.after(0, _do)
 
     def _show_step(self, step):
@@ -1006,26 +1052,31 @@ class App(tk.Tk):
         dev_box.pack(fill="x", pady=4)
 
         items = [
-            ("bt",  "Soundcore Bluetooth", BT_DEV is not None),
-            ("lp",  "Laptop Speakers",     LAPTOP_DEV is not None),
-            ("ext", "Ext Wired (3.5mm)",   EXT_DEV is not None),
-            ("tab", "Wi-Fi Tab S7 FE",     True),
+            ("bt",    "Soundcore Bluetooth", BT_DEV is not None),
+            ("lp",    "Laptop Speakers",     LAPTOP_DEV is not None),
+            ("ext",   "Ext Wired (3.5mm)",   EXT_DEV is not None),
+            ("tab",   "Wi-Fi Tab (S7 FE)",   True),
+            ("phone", "Wi-Fi Phone (S24 FE)",True),
         ]
         for key, label, avail in items:
             row = tk.Frame(dev_box, bg="#1e1e2e")
-            row.pack(fill="x", padx=10, pady=4)
+            row.pack(fill="x", padx=10, pady=3)
             tk.Checkbutton(
                 row, text=label, variable=self._use_vars[key],
                 font=F, bg="#1e1e2e", fg="#cdd6f4", selectcolor="#313244",
                 activebackground="#1e1e2e"
             ).pack(side="left")
-            if key == "tab":
-                cnt = self._tab_srv.client_count()
-                self._tab_status_lbl = tk.Label(
+            if key in ("tab", "phone"):
+                cnt = self._tab_srv.client_count(key)
+                lbl = tk.Label(
                     row, text=f"● Connected ({cnt})" if cnt else "○ Not connected",
                     font=F, bg="#1e1e2e", fg="#a6e3a1" if cnt else "#f38ba8"
                 )
-                self._tab_status_lbl.pack(side="right")
+                lbl.pack(side="right")
+                if key == "tab":
+                    self._tab_status_lbl = lbl
+                else:
+                    self._phone_status_lbl = lbl
             else:
                 tk.Label(
                     row, text="✓ Ready" if avail else "○ Not detected",
@@ -1068,8 +1119,11 @@ class App(tk.Tk):
         tk.Label(self._body, text="Assign Audio Role & Volume for Each Device",
                  font=HF, bg="#1e1e2e", fg="#89b4fa").pack(anchor="w", pady=(4, 8))
 
-        names = {"bt": "Soundcore BT", "lp": "Laptop Speaker", "ext": "Ext Wired", "tab": "Wi-Fi Tab S7 FE"}
-        for key in ("bt", "lp", "ext", "tab"):
+        names = {
+            "bt": "Soundcore BT", "lp": "Laptop Speaker",
+            "ext": "Ext Wired", "tab": "Wi-Fi Tab (S7 FE)", "phone": "Wi-Fi Phone (S24 FE)",
+        }
+        for key in ("bt", "lp", "ext", "tab", "phone"):
             if not self._use_vars[key].get():
                 continue
             row = tk.Frame(self._body, bg="#181825", pady=6, padx=8)
@@ -1129,13 +1183,35 @@ class App(tk.Tk):
         self._btn_auto_cal.configure(state="disabled")
         self._ping_var.set(0)
 
+        def _after_phone(ph_ms):
+            def _ui():
+                if ph_ms > 0:
+                    self._phone_delay_ms = max(0.0, round(self._delay_ms - ph_ms, 1))
+                    self._save_config()
+                self._btn_auto_cal.configure(state="normal")
+                self._show_step(3)
+            self.after(0, _ui)
+
+        def _run_phone():
+            if self._use_vars["phone"].get() and self._tab_srv.client_count("phone") > 0:
+                self._ping_var.set(0)
+                self._cal_lbl.configure(text="Calibrating Wi-Fi Phone ...")
+                self._calibrator = TabletCalibrator(
+                    self._tab_srv, "phone",
+                    lambda n, d: self.after(0, lambda: (self._ping_var.set(n), self._cal_lbl.configure(text=f"Phone Ping {n}/{N_PINGS}: {d:.1f} ms"))),
+                    _after_phone, self._log_line,
+                )
+                threading.Thread(target=self._calibrator.run, daemon=True).start()
+            else:
+                self._btn_auto_cal.configure(state="normal")
+                self._show_step(3)
+
         def _after_tab(tab_net_ms):
             def _ui():
                 if tab_net_ms > 0:
                     self._tab_delay_ms = max(0.0, round(self._delay_ms - tab_net_ms, 1))
                     self._save_config()
-                self._btn_auto_cal.configure(state="normal")
-                self._show_step(3)
+                _run_phone()
             self.after(0, _ui)
 
         def _after_bt(bt_ms):
@@ -1143,18 +1219,17 @@ class App(tk.Tk):
                 if bt_ms > 0:
                     self._delay_ms = round(bt_ms, 1)
                     self._save_config()
-                if self._use_vars["tab"].get() and self._tab_srv.client_count() > 0:
+                if self._use_vars["tab"].get() and self._tab_srv.client_count("tab") > 0:
                     self._ping_var.set(0)
                     self._cal_lbl.configure(text="Calibrating Wi-Fi Tab ...")
                     self._calibrator = TabletCalibrator(
-                        self._tab_srv,
+                        self._tab_srv, "tab",
                         lambda n, d: self.after(0, lambda: (self._ping_var.set(n), self._cal_lbl.configure(text=f"Tab Ping {n}/{N_PINGS}: {d:.1f} ms"))),
                         _after_tab, self._log_line,
                     )
                     threading.Thread(target=self._calibrator.run, daemon=True).start()
                 else:
-                    self._btn_auto_cal.configure(state="normal")
-                    self._show_step(3)
+                    _run_phone()
             self.after(0, _ui)
 
         if self._use_vars["bt"].get():
@@ -1164,10 +1239,8 @@ class App(tk.Tk):
                 _after_bt, self._log_line,
             )
             threading.Thread(target=self._calibrator.run, daemon=True).start()
-        elif self._use_vars["tab"].get() and self._tab_srv.client_count() > 0:
-            _after_bt(0.0)
         else:
-            self._show_step(3)
+            _after_bt(0.0)
 
     # ── STEP 4: PLAYBACK & +/- TYPEABLE DELAY CONTROLS (NO SLIDER) ─────────────
     def _build_step4(self):
@@ -1176,12 +1249,15 @@ class App(tk.Tk):
         tk.Label(self._body, text="Live Synced Playback & Exact Delay Controls",
                  font=HF, bg="#1e1e2e", fg="#89b4fa").pack(anchor="w", pady=(4, 8))
 
-        self._bt_delay_entry_var  = tk.StringVar(value=f"{self._delay_ms:.1f}")
-        self._tab_delay_entry_var = tk.StringVar(value=f"{self._tab_delay_ms:.1f}")
+        self._bt_delay_entry_var    = tk.StringVar(value=f"{self._delay_ms:.1f}")
+        self._tab_delay_entry_var   = tk.StringVar(value=f"{self._tab_delay_ms:.1f}")
+        self._phone_delay_entry_var = tk.StringVar(value=f"{self._phone_delay_ms:.1f}")
 
         self._make_delay_row("Wired Sync Delay (ms):", self._bt_delay_entry_var, self._nudge_bt_delay, self._apply_bt_delay)
         if self._use_vars["tab"].get():
             self._make_delay_row("Wi-Fi Tab Delay (ms):", self._tab_delay_entry_var, self._nudge_tab_delay, self._apply_tab_delay)
+        if self._use_vars["phone"].get():
+            self._make_delay_row("Wi-Fi Phone Delay (ms):", self._phone_delay_entry_var, self._nudge_phone_delay, self._apply_phone_delay)
 
         # Playback buttons
         row1 = tk.Frame(self._body, bg="#1e1e2e")
@@ -1258,6 +1334,20 @@ class App(tk.Tk):
         except ValueError:
             self._tab_delay_entry_var.set(f"{self._tab_delay_ms:.1f}")
 
+    def _nudge_phone_delay(self, delta):
+        self._phone_delay_ms = max(0.0, round(self._phone_delay_ms + delta, 1))
+        self._phone_delay_entry_var.set(f"{self._phone_delay_ms:.1f}")
+        self._save_config()
+
+    def _apply_phone_delay(self):
+        try:
+            self._phone_delay_ms = max(0.0, float(self._phone_delay_entry_var.get()))
+            self._phone_delay_entry_var.set(f"{self._phone_delay_ms:.1f}")
+            self._save_config()
+            self._log_line(f"Wi-Fi Phone delay set to {self._phone_delay_ms:.1f} ms")
+        except ValueError:
+            self._phone_delay_entry_var.set(f"{self._phone_delay_ms:.1f}")
+
     # ── HELPERS & ACTIONS ──────────────────────────────────────────────────────
     def _gains_dict(self):
         return {k: float(v.get()) / 100.0 for k, v in self._gain_vars.items()}
@@ -1272,13 +1362,14 @@ class App(tk.Tk):
         self._stop_met()
         self._stop_bridge()
         self._bridge = RoleRouter(
-            delay_getter     = lambda: self._delay_ms,
-            tab_delay_getter = lambda: self._tab_delay_ms,
-            roles_getter     = self._roles_dict,
-            gains_getter     = self._gains_dict,
-            enabled_getter   = self._enabled_dict,
-            tab_srv          = self._tab_srv,
-            log_cb           = self._log_line,
+            delay_getter       = lambda: self._delay_ms,
+            tab_delay_getter   = lambda: self._tab_delay_ms,
+            phone_delay_getter = lambda: self._phone_delay_ms,
+            roles_getter       = self._roles_dict,
+            gains_getter       = self._gains_dict,
+            enabled_getter     = self._enabled_dict,
+            tab_srv            = self._tab_srv,
+            log_cb             = self._log_line,
         )
         if self._bridge.start():
             self._btn_bridge.configure(state="disabled")
@@ -1298,12 +1389,13 @@ class App(tk.Tk):
         self._stop_bridge()
         self._stop_met()
         self._metronome = MetronomePlayer(
-            delay_getter     = lambda: self._delay_ms,
-            tab_delay_getter = lambda: self._tab_delay_ms,
-            gains_getter     = self._gains_dict,
-            enabled_getter   = self._enabled_dict,
-            tab_srv          = self._tab_srv,
-            log_cb           = self._log_line,
+            delay_getter       = lambda: self._delay_ms,
+            tab_delay_getter   = lambda: self._tab_delay_ms,
+            phone_delay_getter = lambda: self._phone_delay_ms,
+            gains_getter       = self._gains_dict,
+            enabled_getter     = self._enabled_dict,
+            tab_srv            = self._tab_srv,
+            log_cb             = self._log_line,
         )
         if self._metronome.start():
             self._btn_met.configure(state="disabled")
@@ -1340,10 +1432,11 @@ class App(tk.Tk):
                         except Exception as exc:
                             self._log_line(f"  Error: {exc}")
                         time.sleep(0.15)
-                if enabled["tab"] and self._tab_srv.client_count() > 0:
-                    self._log_line(f"🔊 Tab S7 FE ({int(gains['tab']*100)}%)")
-                    self._tab_srv.push_pcm(tone[:, 0] * gains["tab"])
-                    time.sleep(0.45)
+                for wk, wname in (("tab", "Tab S7 FE"), ("phone", "Phone S24 FE")):
+                    if enabled[wk] and self._tab_srv.client_count(wk) > 0:
+                        self._log_line(f"🔊 {wname} ({int(gains[wk]*100)}%)")
+                        self._tab_srv.push_pcm(wk, tone * gains[wk])
+                        time.sleep(0.45)
             finally:
                 ctypes.windll.ole32.CoUninitialize()
         threading.Thread(target=_worker, daemon=True).start()
@@ -1377,8 +1470,9 @@ class App(tk.Tk):
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
-            self._delay_ms     = float(cfg.get("cal_delay_ms", 250.0))
-            self._tab_delay_ms = float(cfg.get("tab_delay_ms", 160.0))
+            self._delay_ms       = float(cfg.get("cal_delay_ms", 250.0))
+            self._tab_delay_ms   = float(cfg.get("tab_delay_ms", 160.0))
+            self._phone_delay_ms = float(cfg.get("phone_delay_ms", 160.0))
             for k in self._gain_vars:
                 if f"{k}_vol" in cfg:
                     self._gain_vars[k].set(float(cfg[f"{k}_vol"]))
@@ -1393,6 +1487,7 @@ class App(tk.Tk):
             data = {
                 "cal_delay_ms": round(self._delay_ms, 2),
                 "tab_delay_ms": round(self._tab_delay_ms, 2),
+                "phone_delay_ms": round(self._phone_delay_ms, 2),
             }
             for k, v in self._gain_vars.items():
                 data[f"{k}_vol"] = float(v.get())
