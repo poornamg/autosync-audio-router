@@ -308,8 +308,18 @@ TABLET_HTML = """<!DOCTYPE html>
   <div id="dbg">Packets: 0</div>
   <audio id="bgAudio" loop playsinline style="display:none"></audio>
 <script>
-const SILENT_WAV = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
-let ctx = null, ws = null, nextTime = 0, wantRun = false, pktCount = 0, reconnTimer = null;
+// Generate a valid 1.0s silent WAV Blob so Android keeps MediaSession alive when screen is off
+function makeSilentWavUrl() {
+  const sr = 8000, n = sr, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  w(0,'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8,'WAVE'); w(12,'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true); w(36,'data'); v.setUint32(40, n * 2, true);
+  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+}
+const SILENT_WAV = makeSilentWavUrl();
+let ctx = null, keepOsc = null, ws = null, nextTime = 0, wantRun = false, pktCount = 0, reconnTimer = null;
 const audioEl = document.getElementById('bgAudio');
 const devSel = document.getElementById('dev');
 
@@ -335,6 +345,7 @@ function connectWS() {
     pktCount++;
     const i16 = new Int16Array(ev.data);
     const frames = i16.length / 2;
+    if (frames === 0) return;
     const buf = ctx.createBuffer(2, frames, 48000);
     const chL = buf.getChannelData(0);
     const chR = buf.getChannelData(1);
@@ -350,8 +361,8 @@ function connectWS() {
       document.getElementById('dbg').textContent = `Packets: ${pktCount} | Level: ${(peak*100).toFixed(0)}%`;
     }
     const now = ctx.currentTime;
-    if (nextTime < now + 0.01) nextTime = now + 0.05;
-    if (nextTime > now + 0.30) return;
+    if (nextTime < now + 0.005) nextTime = now + 0.04;
+    if (nextTime > now + 0.25) return;
     const src = ctx.createBufferSource();
     src.buffer = buf;
     src.connect(ctx.destination);
@@ -361,7 +372,7 @@ function connectWS() {
   ws.onclose = () => {
     if (wantRun) {
       document.getElementById('st').textContent = 'Reconnecting ...';
-      reconnTimer = setTimeout(connectWS, 500);
+      reconnTimer = setTimeout(connectWS, 350);
     }
   };
   ws.onerror = () => { try { ws.close(); } catch(e){} };
@@ -373,6 +384,16 @@ function toggle() {
   devSel.disabled = true;
   ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
   if (ctx.state === 'suspended') ctx.resume();
+
+  // Inaudible -100 dB oscillator keeps Android Chrome audio thread awake when screen is off
+  const kg = ctx.createGain();
+  kg.gain.value = 0.00001;
+  keepOsc = ctx.createOscillator();
+  keepOsc.frequency.value = 1;
+  keepOsc.connect(kg);
+  kg.connect(ctx.destination);
+  keepOsc.start();
+
   audioEl.src = SILENT_WAV;
   audioEl.volume = 0.01;
   audioEl.play().catch(()=>{});
@@ -393,6 +414,7 @@ function stop() {
   devSel.disabled = false;
   if (reconnTimer) { clearTimeout(reconnTimer); reconnTimer = null; }
   if (ws) { try { ws.close(); } catch(e){} ws = null; }
+  if (keepOsc) { try { keepOsc.stop(); } catch(e){} keepOsc = null; }
   if (ctx) { try { ctx.close(); } catch(e){} ctx = null; }
   audioEl.pause();
   if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'none';
@@ -496,7 +518,7 @@ class TabletCenterServer:
                     f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
                 )
                 conn.sendall(resp.encode("utf-8"))
-                conn.settimeout(3.0)
+                conn.settimeout(10.0)
                 q = queue.Queue(maxsize=40)
                 with self._lock:
                     self._clients.append((dev_id, conn, q))
@@ -507,13 +529,13 @@ class TabletCenterServer:
                 def sender():
                     while self._running:
                         try:
-                            frame = q.get(timeout=3.0)
+                            frame = q.get(timeout=2.0)
                             if frame is None:
                                 break
                             conn.sendall(frame)
                         except queue.Empty:
                             try:
-                                conn.sendall(b"\x8a\x00")
+                                conn.sendall(b"\x89\x00")  # WebSocket PING keepalive
                             except Exception:
                                 break
                         except Exception:
@@ -597,7 +619,13 @@ class TabletCenterServer:
 # PLAYBACK ENGINES (METRONOME & ROLE-BASED 5.1 ROUTER)
 # ══════════════════════════════════════════════════════════════════════════════
 class MetronomePlayer:
-    """Barrier-synchronized metronome across all selected active devices."""
+    """
+    Continuous 20ms master-clock metronome across all selected active devices.
+    Eliminates Windows 15.6ms sleep jitter, WASAPI barrier drift, and browser
+    nextTime re-anchoring so sync stays rock-solid beat after beat.
+    """
+
+    CHUNK = 960  # 20 ms @ 48 kHz
 
     def __init__(self, delay_getter, tab_delay_getter, phone_delay_getter, gains_getter, enabled_getter, tab_srv, log_cb):
         self.delay_getter       = delay_getter
@@ -608,91 +636,176 @@ class MetronomePlayer:
         self.tab_srv            = tab_srv
         self.log_cb             = log_cb
         self._running           = False
-        self._barrier           = None
+        self._pa                = None
+        self._streams           = []
+        self._lock              = threading.Lock()
+        self._bufs              = {}
 
     def start(self):
-        resolve_sd_devices()
+        if not HAS_PYAUDIO:
+            self.log_cb("✗ pyaudiowpatch not installed.")
+            return False
+
+        self._pa = pyaudio.PyAudio()
+        wasapi_idx = self._pa.get_host_api_info_by_type(pyaudio.paWASAPI)["index"]
         enabled = self.enabled_getter()
-        targets = []
-        if enabled.get("bt") and BT_DEV is not None:
-            targets.append(("BT", BT_DEV, False, lambda: self.gains_getter()["bt"]))
-        if enabled.get("lp") and LAPTOP_DEV is not None:
-            targets.append(("Laptop", LAPTOP_DEV, True, lambda: self.gains_getter()["lp"]))
-        if enabled.get("ext") and EXT_DEV is not None:
-            targets.append(("Ext", EXT_DEV, True, lambda: self.gains_getter()["ext"]))
+
+        bt_out = lp_out = ext_out = None
+        for i in range(self._pa.get_device_count()):
+            d = self._pa.get_device_info_by_index(i)
+            if d["hostApi"] != wasapi_idx or d.get("isLoopbackDevice") or d["maxOutputChannels"] < 2:
+                continue
+            nm = d["name"].lower()
+            if "soundcore" in nm:
+                bt_out = d
+            elif "realtek" in nm and "speaker" in nm:
+                lp_out = d
+            elif "realtek" in nm and "headphone" in nm:
+                ext_out = d
+
+        outs = []
+        if enabled.get("bt") and bt_out:
+            outs.append(("bt", bt_out, False))
+        if enabled.get("lp") and lp_out:
+            outs.append(("lp", lp_out, True))
+        if enabled.get("ext") and ext_out:
+            outs.append(("ext", ext_out, True))
 
         wifi_devs = []
         if enabled.get("tab") and self.tab_srv and self.tab_srv.client_count("tab") > 0:
-            wifi_devs.append(("tab", self.tab_delay_getter))
+            wifi_devs.append("tab")
         if enabled.get("phone") and self.tab_srv and self.tab_srv.client_count("phone") > 0:
-            wifi_devs.append(("phone", self.phone_delay_getter))
+            wifi_devs.append("phone")
 
-        n = len(targets) + len(wifi_devs)
-        if n == 0:
+        if not outs and not wifi_devs:
             self.log_cb("✗ No active playback devices selected.")
+            self._pa.terminate(); self._pa = None
             return False
 
+        bt_jitter = 1920  # 40 ms jitter cushion
+        wired_pad = int(SR * max(0.0, self.delay_getter()) / 1000)
+        tab_pad   = int(SR * max(0.0, self.tab_delay_getter()) / 1000)
+        phone_pad = int(SR * max(0.0, self.phone_delay_getter()) / 1000)
+
+        self._bufs = {
+            "bt":    np.zeros((bt_jitter, 2), dtype=np.float32),
+            "lp":    np.zeros((wired_pad + bt_jitter, 2), dtype=np.float32),
+            "ext":   np.zeros((wired_pad + bt_jitter, 2), dtype=np.float32),
+            "tab":   np.zeros((tab_pad + bt_jitter, 2), dtype=np.float32),
+            "phone": np.zeros((phone_pad + bt_jitter, 2), dtype=np.float32),
+        }
+
         self._running = True
-        self._barrier = threading.Barrier(n)
-        for name, dev, is_delayed, g_fn in targets:
-            threading.Thread(target=self._loop, args=(name, dev, is_delayed, g_fn), daemon=True).start()
-        for dev_id, d_fn in wifi_devs:
-            threading.Thread(target=self._wifi_loop, args=(dev_id, d_fn), daemon=True).start()
-        self.log_cb(f"▶ Metronome running on {n} device(s).")
-        return True
 
-    def stop(self):
-        self._running = False
-        if self._barrier:
-            try:
-                self._barrier.abort()
-            except Exception:
-                pass
-        self.log_cb("■ Metronome stopped.")
+        def make_out(key):
+            def out_cb(_in, frame_count, _ti, _st):
+                if not self._running:
+                    return (np.zeros((frame_count, 2), np.float32).tobytes(), pyaudio.paComplete)
+                with self._lock:
+                    b = self._bufs[key]
+                    if len(b) >= frame_count:
+                        chunk = b[:frame_count]
+                        self._bufs[key] = b[frame_count:]
+                    else:
+                        chunk = np.zeros((frame_count, 2), dtype=np.float32)
+                return (chunk.astype(np.float32).tobytes(), pyaudio.paContinue)
+            return out_cb
 
-    def _loop(self, label, dev, is_delayed, gain_fn):
-        ctypes.windll.ole32.CoInitializeEx(None, 0)
-        base_tick = make_tone(MET_FREQ, MET_DUR)
         try:
-            with sd.OutputStream(device=dev, samplerate=SR, channels=2, dtype="float32") as spk:
-                while self._running:
-                    total_delay = int(SR * max(0.0, self.delay_getter()) / 1000)
-                    delay_samps = total_delay if is_delayed else 0
-                    tick = base_tick * gain_fn()
-                    cycle = max(int(SR * MET_INTERVAL), total_delay + len(tick) + int(SR * 0.15))
-                    self._barrier.wait()
-                    if delay_samps:
-                        spk.write(silence(delay_samps))
-                    spk.write(tick)
-                    gap = max(0, cycle - len(tick) - delay_samps)
-                    if gap:
-                        spk.write(silence(gap))
-        except threading.BrokenBarrierError:
-            pass
-        except Exception as exc:
-            self.log_cb(f"{label} error: {exc}")
-        finally:
-            ctypes.windll.ole32.CoUninitialize()
+            self._streams = []
+            for key, dev, _del in outs:
+                s = self._pa.open(format=pyaudio.paFloat32, channels=2, rate=SR,
+                                  output=True, output_device_index=dev["index"],
+                                  frames_per_buffer=self.CHUNK, stream_callback=make_out(key))
+                self._streams.append(s)
+            for s in self._streams:
+                s.start_stream()
 
-    def _wifi_loop(self, dev_id, delay_fn):
-        base_tick = make_tone(MET_FREQ, MET_DUR, channels=2)
+            threading.Thread(target=self._master_pump, args=(outs, wifi_devs, bt_jitter), daemon=True).start()
+            self.log_cb(f"▶ Master-clock Metronome running on {len(outs) + len(wifi_devs)} device(s).")
+            return True
+        except Exception as exc:
+            self.log_cb(f"✗ Metronome error: {exc}")
+            self.stop()
+            return False
+
+    def _master_pump(self, outs, wifi_devs, bt_jitter):
+        try:
+            ctypes.windll.winmm.timeBeginPeriod(1)
+        except Exception:
+            pass
+        tick = make_tone(MET_FREQ, MET_DUR, channels=2)
+        pos = 0
+        t_next = time.perf_counter()
+        chunk_s = self.CHUNK / SR
         try:
             while self._running:
                 total_delay_s = max(0.0, self.delay_getter()) / 1000.0
-                w_delay_s     = max(0.0, delay_fn()) / 1000.0
-                cycle_s       = max(MET_INTERVAL, total_delay_s + MET_DUR + 0.15)
-                self._barrier.wait()
-                t0 = time.perf_counter()
-                if w_delay_s > 0:
-                    time.sleep(w_delay_s)
-                if not self._running:
-                    break
-                self.tab_srv.push_pcm(dev_id, base_tick * self.gains_getter()[dev_id])
-                rem = cycle_s - (time.perf_counter() - t0)
-                if rem > 0:
-                    time.sleep(rem)
-        except threading.BrokenBarrierError:
-            pass
+                cycle_samps = max(int(SR * MET_INTERVAL), int(SR * (total_delay_s + MET_DUR + 0.20)))
+
+                # Generate 20ms master chunk on sample grid
+                chunk = np.zeros((self.CHUNK, 2), dtype=np.float32)
+                for j in range(self.CHUNK):
+                    p = (pos + j) % cycle_samps
+                    if p < len(tick):
+                        chunk[j] = tick[p]
+                pos = (pos + self.CHUNK) % cycle_samps
+
+                gains = self.gains_getter()
+                wired_pad = int(SR * max(0.0, self.delay_getter()) / 1000)
+                pads = {
+                    "bt":    bt_jitter,
+                    "lp":    wired_pad + bt_jitter,
+                    "ext":   wired_pad + bt_jitter,
+                    "tab":   int(SR * max(0.0, self.tab_delay_getter()) / 1000) + bt_jitter,
+                    "phone": int(SR * max(0.0, self.phone_delay_getter()) / 1000) + bt_jitter,
+                }
+
+                wifi_send = []
+                with self._lock:
+                    for key, _dev, _del in outs:
+                        self._bufs[key] = np.vstack([self._bufs[key], chunk * gains[key]])
+                        if len(self._bufs[key]) > pads[key] + SR // 4:
+                            self._bufs[key] = self._bufs[key][-(pads[key] + self.CHUNK):]
+                    for wk in wifi_devs:
+                        self._bufs[wk] = np.vstack([self._bufs[wk], chunk * gains[wk]])
+                        if len(self._bufs[wk]) >= self.CHUNK:
+                            wchunk = self._bufs[wk][:self.CHUNK]
+                            self._bufs[wk] = self._bufs[wk][self.CHUNK:]
+                            if len(self._bufs[wk]) > pads[wk] + SR // 4:
+                                self._bufs[wk] = self._bufs[wk][-(pads[wk] + self.CHUNK):]
+                            wifi_send.append((wk, wchunk))
+
+                for wk, wchunk in wifi_send:
+                    self.tab_srv.push_pcm(wk, wchunk)
+
+                t_next += chunk_s
+                dt = t_next - time.perf_counter()
+                if dt > 0:
+                    time.sleep(dt)
+                elif dt < -0.1:
+                    t_next = time.perf_counter()
+        finally:
+            try:
+                ctypes.windll.winmm.timeEndPeriod(1)
+            except Exception:
+                pass
+
+    def stop(self):
+        self._running = False
+        for s in self._streams:
+            try:
+                s.stop_stream(); s.close()
+            except Exception:
+                pass
+        self._streams = []
+        if self._pa:
+            try:
+                self._pa.terminate()
+            except Exception:
+                pass
+            self._pa = None
+        self.log_cb("■ Metronome stopped.")
 
 
 class RoleRouter:
@@ -825,11 +938,11 @@ class RoleRouter:
                 self._bufs["lp"]  = np.vstack([self._bufs["lp"], lp_sig])
                 self._bufs["ext"] = np.vstack([self._bufs["ext"], ext_sig])
 
-                if len(self._bufs["bt"]) > SR // 2:
-                    self._bufs["bt"] = self._bufs["bt"][-(frame_count * 2):]
+                if len(self._bufs["bt"]) > bt_jitter + 2400:
+                    self._bufs["bt"] = self._bufs["bt"][-(bt_jitter + frame_count):]
                 for k in ("lp", "ext"):
-                    if len(self._bufs[k]) > target + SR // 2:
-                        self._bufs[k] = self._bufs[k][-(target + frame_count):]
+                    if len(self._bufs[k]) > target + bt_jitter + 2400:
+                        self._bufs[k] = self._bufs[k][-(target + bt_jitter + frame_count):]
 
                 for wk, wsig in (("tab", tab_sig), ("phone", phone_sig)):
                     if enabled.get(wk) and self.tab_srv and self.tab_srv.client_count(wk) > 0:
@@ -838,7 +951,7 @@ class RoleRouter:
                         if len(self._wifi_bufs[wk]) >= pad + frame_count:
                             wifi_chunks[wk] = self._wifi_bufs[wk][:frame_count]
                             self._wifi_bufs[wk] = self._wifi_bufs[wk][frame_count:]
-                        if len(self._wifi_bufs[wk]) > pad + SR // 2:
+                        if len(self._wifi_bufs[wk]) > pad + 2400:
                             self._wifi_bufs[wk] = self._wifi_bufs[wk][-(pad + frame_count):]
 
             for wk, chunk in wifi_chunks.items():
@@ -1417,17 +1530,21 @@ class App(tk.Tk):
             self._btn_met.configure(state="normal")
             self._btn_stop_met.configure(state="disabled")
 
-    def _play_single_device(self, key, on_done=None):
-        """Play a 0.45s 880 Hz tone ONLY on the specified device ('bt','lp','ext','tab','phone')."""
+    def _play_single_device(self, key, channel="LR", on_done=None):
+        """Play a 0.45s 880 Hz tone ONLY on the specified device and channel ('L','R','LR')."""
         def _worker():
             ctypes.windll.ole32.CoInitializeEx(None, 0)
             try:
                 resolve_sd_devices()
                 tone = make_tone(880, 0.45, amp=0.65)
+                if channel == "L":
+                    tone[:, 1] = 0.0
+                elif channel == "R":
+                    tone[:, 0] = 0.0
                 gain = self._gains_dict()[key]
                 if key in ("tab", "phone"):
                     if self._tab_srv.client_count(key) > 0:
-                        self._log_line(f"🔊 Solo test: {key.upper()} ({int(gain*100)}%)")
+                        self._log_line(f"🔊 Solo test: {key.upper()} [{channel}] ({int(gain*100)}%)")
                         self._tab_srv.push_pcm(key, tone * gain)
                         time.sleep(0.5)
                     else:
@@ -1436,7 +1553,7 @@ class App(tk.Tk):
                     dev_map = {"bt": BT_DEV, "lp": LAPTOP_DEV, "ext": EXT_DEV}
                     dev = dev_map.get(key)
                     if dev is not None:
-                        self._log_line(f"🔊 Solo test: {key.upper()} ({int(gain*100)}%)")
+                        self._log_line(f"🔊 Solo test: {key.upper()} [{channel}] ({int(gain*100)}%)")
                         with sd.OutputStream(device=dev, samplerate=SR, channels=2, dtype="float32") as spk:
                             spk.write(tone * gain)
                     else:
@@ -1489,14 +1606,14 @@ class App(tk.Tk):
         # Track how many devices share a role to offset neatly
         used_count = {r: 0 for r in role_slots}
 
-        def make_card(cx, cy, key, title, sub):
+        def make_card(cx, cy, key, title, sub, channel="LR"):
             w, h = 148, 56
             x1, y1, x2, y2 = cx - w // 2, cy - h // 2, cx + w // 2, cy + h // 2
             rect = canvas.create_rectangle(x1, y1, x2, y2, fill="#313244", outline="#89b4fa", width=2)
             t1 = canvas.create_text(cx, cy - 10, text=title, fill="#cdd6f4", font=("Consolas", 9, "bold"))
             t2 = canvas.create_text(cx, cy + 10, text=sub, fill="#a6adc8", font=("Consolas", 8))
 
-            def on_click(_e, k=key, r=rect, lbl1=t1, lbl2=t2):
+            def on_click(_e, k=key, ch=channel, r=rect, lbl1=t1, lbl2=t2):
                 canvas.itemconfig(r, fill="#a6e3a1", outline="#ffffff")
                 canvas.itemconfig(lbl1, fill="#11111b")
                 canvas.itemconfig(lbl2, fill="#11111b")
@@ -1505,7 +1622,7 @@ class App(tk.Tk):
                         canvas.itemconfig(r, fill="#313244", outline="#89b4fa")
                         canvas.itemconfig(lbl1, fill="#cdd6f4")
                         canvas.itemconfig(lbl2, fill="#a6adc8")
-                self._play_single_device(k, on_done=_reset)
+                self._play_single_device(k, channel=ch, on_done=_reset)
 
             for item in (rect, t1, t2):
                 canvas.tag_bind(item, "<Button-1>", on_click)
@@ -1516,17 +1633,16 @@ class App(tk.Tk):
             role = roles[key]
             pct = int(gains[key] * 100)
             if role in ("Front L/R", "Rear L/R") and used_count[role] == 0:
-                # Stereo pair: show Left and Right nodes for the same device
                 pts = role_slots[role]
                 side_lbls = ("L", "R")
                 for (cx, cy), s_lbl in zip(pts, side_lbls):
-                    make_card(cx, cy, key, f"{names[key]} ({s_lbl})", f"{role} | {pct}%")
+                    make_card(cx, cy, key, f"{names[key]} ({s_lbl})", f"{role} | {pct}%", channel=s_lbl)
                 used_count[role] += 1
             else:
                 pts = role_slots.get(role, [(270, 385)])
                 idx = min(used_count[role], len(pts) - 1)
                 cx, cy = pts[idx]
-                make_card(cx, cy, key, names[key], f"{role} | {pct}%")
+                make_card(cx, cy, key, names[key], f"{role} | {pct}%", channel="LR")
                 used_count[role] += 1
 
     def _test_volumes(self):
