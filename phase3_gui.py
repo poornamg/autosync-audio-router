@@ -359,8 +359,8 @@ MOBILE_HTML = """<!DOCTYPE html>
   <h2 id="title">Wi-Fi Surround Speaker</h2>
   <select id="dev"></select>
   <select id="mode">
-    <option value="ws">Low Latency (~50ms WebAudio)</option>
-    <option value="native">Background-Safe (~1s delay, Native)</option>
+    <option value="ws">Low Latency (~50ms WebAudio — Recommended)</option>
+    <option value="native">Slow Fallback (~1s delay, Native Audio)</option>
   </select>
   <button id="btn" onclick="toggle()">Tap to Connect Speaker</button>
 
@@ -396,12 +396,18 @@ devSel.addEventListener('change', updateTitle);
 updateTitle();
 
 function makeSilentWavUrl() {
+  // 18 Hz sub-bass at amplitude 3/32768 (-81 dB): inaudible on phone/tab speakers,
+  // but bypasses Chrome's all-zero silence detector so Android keeps AudioFocus on screen-off.
   const sr = 8000, n = sr, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
   const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
   w(0,'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8,'WAVE'); w(12,'fmt ');
   v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
   v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true);
   v.setUint16(34, 16, true); w(36,'data'); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) {
+    const s = Math.round(3 * Math.sin(2 * Math.PI * 18 * i / sr));
+    v.setInt16(44 + i * 2, s, true);
+  }
   return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
 }
 const SILENT_WAV = makeSilentWavUrl();
@@ -532,7 +538,7 @@ function toggle() {
 
     audioEl.loop = true;
     audioEl.src = SILENT_WAV;
-    audioEl.volume = 0.01;
+    audioEl.volume = 1.0;
     audioEl.play().catch(()=>{});
     pktCount = 0;
     connectWS();
