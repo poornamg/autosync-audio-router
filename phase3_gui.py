@@ -1,6 +1,6 @@
 """
-4-Channel Auto-Sync Audio Router — Guided Wizard Edition
-=========================================================
+Multi-Channel Auto-Sync Audio Router — Guided Wizard Edition
+============================================================
 4-step guided setup:
   1. Select how many & which devices are connected (2 / 3 / 4 devices)
   2. Assign roles (Front L/R, Center, Rear L/R, Off) & per-device volumes
@@ -365,7 +365,7 @@ function toggle() {
   if ('mediaSession' in navigator) {
     navigator.mediaSession.metadata = new MediaMetadata({
       title: 'Center Channel Speaker',
-      artist: '4-Channel Auto-Sync Router',
+      artist: 'Multi-Channel Auto-Sync Router',
     });
     navigator.mediaSession.playbackState = 'playing';
     navigator.mediaSession.setActionHandler('play', () => audioEl.play().catch(()=>{}));
@@ -880,7 +880,7 @@ ROLES = ["Front L/R", "Center", "Rear L/R", "Off"]
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("4-Channel Auto-Sync Audio Router — Wizard")
+        self.title("Multi-Channel Auto-Sync Audio Router")
         self.geometry("620x660")
         self.resizable(False, False)
         self.configure(bg="#1e1e2e")
@@ -923,7 +923,7 @@ class App(tk.Tk):
         self._show_step(0)
 
     def _build_shell(self):
-        tk.Label(self, text="4-Channel Auto-Sync Audio Router",
+        tk.Label(self, text="Multi-Channel Auto-Sync Audio Router",
                  font=("Consolas", 14, "bold"), bg="#1e1e2e", fg="#cba6f7").pack(pady=(12, 4))
 
         # Step indicator bar
