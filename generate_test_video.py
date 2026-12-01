@@ -1,7 +1,7 @@
 """
-Generate 4-Channel Surround Test Video (Front L, Front R, Center, Rear L, Rear R + Sync)
+Generate 5.1 Multi-Channel Surround Test Video (FL, FR, Center, Rear L, Rear R + Sync)
 =======================================================================================
-Creates `surround_test_4ch.mkv` (1280x720 @ 30fps, 24 seconds) with a
+Creates `surround_test_5.1.mkv` (1280x720 @ 30fps, 24 seconds) with a
 48,000 Hz 5.1-channel PCM audio track:
   •  0s –  4s : FRONT LEFT  (FL, ch0) — 330+660 Hz pulse
   •  4s –  8s : FRONT RIGHT (FR, ch1) — 554+1108 Hz chime
@@ -21,7 +21,7 @@ import imageio_ffmpeg
 OUT_DIR  = os.path.dirname(os.path.abspath(__file__))
 TMP_VID  = os.path.join(OUT_DIR, "_tmp_video.mp4")
 TMP_WAV  = os.path.join(OUT_DIR, "_tmp_audio.wav")
-OUT_MKV  = os.path.join(OUT_DIR, "surround_test_4ch.mkv")
+OUT_MKV  = os.path.join(OUT_DIR, "surround_test_5.1.mkv")
 
 SR       = 48_000
 FPS      = 30

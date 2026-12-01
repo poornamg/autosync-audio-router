@@ -1,38 +1,67 @@
 # Multi-Channel Auto-Sync Audio Router
 
-A user-friendly Windows 11 desktop application that turns any combination of **Bluetooth speakers**, **built-in laptop speakers**, **wired external speakers**, and **Wi-Fi tablet/phone browsers** (e.g., Galaxy Tab S7 FE) into a synchronized multi-channel surround system using automated microphone-based latency calibration.
+A lightweight Windows 11 desktop application that combines **Bluetooth speakers**, **built-in laptop speakers**, **wired external speakers**, and **phones/tablets over Wi-Fi** into a synchronized multi-channel surround sound system—using automated microphone-based latency calibration.
 
-## Key Features
+## Features
+
 - **4-Step Guided Setup Wizard:**
-  1. **Select Devices:** Choose 2, 3, or 4+ speakers (Bluetooth, Laptop, Wired External, Wi-Fi Tablet) with live detection and a scannable **QR code**.
-  2. **Assign Roles & Volumes:** Map any speaker to **Front L/R**, **Center**, **Rear L/R**, or **Off**, adjust individual volumes (`0%–150%`), and test each speaker.
-  3. **Auto-Sync or Skip:** Run automated **10-ping matched-filter mic calibration** for both **Bluetooth** and **Wi-Fi Tablet** devices, or skip to use saved delays.
-  4. **Live Playback & Exact Delay Controls:** Fine-tune **Wired** and **Wi-Fi Tab** delays by typing exact millisecond values or nudging with **`-10` / `-1` / `+1` / `+10`** buttons—persisted automatically to `sync_config.json`.
-- **5.1 Discrete Channel Routing (via VB-Cable):**
-  - Captures 6-channel audio from `CABLE Input [Loopback]` @ 48,000 Hz (`WASAPI`).
-  - Automatically falls back to driverless **WASAPI Loopback** when VB-Cable is not installed.
+  1. **Devices:** Dynamically discovers all Windows WASAPI System & Bluetooth output devices (no hardcoded names) and lets you add unlimited named **Wi-Fi Speakers** with per-device **QR codes**.
+  2. **Roles & Volume:** Assign any speaker to **Front L/R**, **Center**, **Rear L/R**, or **Off**, balance volumes (`0%–150%`), and verify placement using the **Interactive 2D Room Speaker Visualizer** (click any speaker or run **Auto-Test All**).
+  3. **Auto-Sync Calibration:** Runs automated **10-ping matched-filter mic calibration** for Bluetooth and Wi-Fi devices (or skip to use saved delays).
+  4. **Live Mixer & Audio Router:** Per-device **Volume sliders**, **Mute toggles**, exact **`-10 / -1 / +1 / +10` + typeable millisecond delay controls**, **Master-Clock Metronome**, and **Live Input Detector** (`2.0` / `3.0` / `4.0` / `5.1`) with adaptive routing rules.
 - **Zero-App Wi-Fi Speaker Receiver:**
-  - Built-in HTTP + WebSocket PCM server (`48 kHz`) with **QR code** pairing, **auto-reconnect**, and **screen-off playback** (`MediaSession`).
+  - Built-in HTTP + WebSocket server (`48 kHz` stereo PCM) with local browser gain slider, auto-reconnect, and optional background-safe HTTP WAV stream.
+- **Hotplug & Connection Chimes:**
+  - Plays distinct connect/disconnect audio chimes across active speakers whenever a device joins or drops.
+
+## Architecture
+
+```text
+Media Player (PotPlayer / VLC / Browser / Any App)
+        │
+        ▼
+CABLE Input (VB-Audio Virtual Cable, 6ch @ 48 kHz)
+        │
+        ▼  [WASAPI Loopback 6ch]
+audio_router.py (RoleRouter)
+  ├─ Bluetooth Speakers     (+40 ms jitter cushion)
+  ├─ Wired / Laptop         (+Calibrated BT Delay ms)
+  └─ Wi-Fi Phones / Tablets (+Calibrated Wi-Fi Offset ms via WebSocket)
+```
 
 ## Requirements
-- Windows 11 (Python 3.10+)
-- [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) *(recommended for discrete 5.1 Center/Front/Rear separation)*
-- Python packages:
+
+- **OS:** Windows 11 (48,000 Hz WASAPI endpoints)
+- **Python:** 3.10+
+- **Virtual Audio Driver:** [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) *(recommended for discrete 5.1 channel separation; falls back to Bluetooth Loopback if not installed)*
+- **Python packages:**
   ```powershell
   pip install -r requirements.txt
   ```
 
-## Quick Start
-1. *(Optional, for discrete 5.1 routing)* Install **VB-Cable** and set **CABLE Input** to **5.1 Surround @ 48,000 Hz** in `mmsys.cpl`.
-2. Point your media player (or Windows default audio) to **`CABLE Input (VB-Audio Virtual Cable)`**:
-   - **PotPlayer:** **Audio → Audio Renderer → `DirectSound: CABLE Input`**, **Speakers → `3.0` or `5.1 Channels`**
-   - **VLC:** **Audio → Audio Device → `CABLE Input`**
-   - **MPC-HC / Kodi / Browsers:** Select **`CABLE Input`** as the output device
-3. Launch the wizard:
+## Setup & Usage
+
+1. **Configure VB-Cable (1-time, for discrete 5.1):**
+   - Install **VB-Cable** and open `mmsys.cpl` (`Win + R` → `mmsys.cpl`).
+   - Under **Playback**, select **CABLE Input** → **Configure** → **5.1 Surround** → **Properties → Advanced → 24-bit, 48000 Hz**.
+2. **Route your Media Player to `CABLE Input`:**
+   - **PotPlayer:** Right-click → **Audio → Audio Renderer → `DirectSound: CABLE Input`**, and in `F5 → Audio → Speakers` choose **`3.0` or `5.1 Channels`**.
+   - **VLC:** **Audio → Audio Device → `CABLE Input`**.
+   - **Any Browser / System Audio:** Set **CABLE Input** as your Windows default output device.
+3. **Run the Audio Router:**
    ```powershell
-   python phase3_gui.py
+   python audio_router.py
    ```
-4. *(Optional)* Generate the 5.1 multi-channel test video (`surround_test_4ch.mkv`):
+4. *(Optional)* Generate the 24-second 5.1 surround test video (`surround_test_5.1.mkv`):
    ```powershell
    python generate_test_video.py
    ```
+
+## Branches
+
+- `main`: Stable Multi-Channel Auto-Sync Audio Router (`audio_router.py`, `generate_test_video.py`).
+- `feature/mobile-screenoff-keepalive`: Experimental `18 Hz` sub-bass `MediaSession` keep-alive for Android screen-off WebAudio.
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

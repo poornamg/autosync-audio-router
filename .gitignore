@@ -4,8 +4,8 @@ __pycache__/
 .venv/
 venv/
 sync_config.json
-vbcable/
 archive/
+vbcable/
 *.mkv
 *.mp4
 *.wav
