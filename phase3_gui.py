@@ -1891,8 +1891,16 @@ class App(tk.Tk):
         win.resizable(False, False)
 
         W, H = 560, 440
-        tk.Label(win, text="Click any speaker to test ONLY that speaker/channel",
-                 font=("Consolas", 10, "bold"), bg="#11111b", fg="#cba6f7").pack(pady=(10, 4))
+        top = tk.Frame(win, bg="#11111b")
+        top.pack(fill="x", padx=14, pady=(10, 4))
+        tk.Label(top, text="Click any speaker to test, or run Auto-Sweep",
+                 font=("Consolas", 10, "bold"), bg="#11111b", fg="#cba6f7").pack(side="left")
+
+        sweep_stop = [False]
+        sweep_btn = tk.Button(top, text="▶ Auto-Test All", font=("Consolas", 9, "bold"),
+                              bg="#f9e2af", fg="#11111b", relief=tk.FLAT, padx=10, pady=3)
+        sweep_btn.pack(side="right")
+
         canvas = tk.Canvas(win, width=W, height=H, bg="#181825", highlightthickness=0)
         canvas.pack(padx=14, pady=(4, 12))
 
@@ -1908,39 +1916,77 @@ class App(tk.Tk):
             "Off":       [(280, 395)],
         }
         used = {r: 0 for r in role_slots}
+        cards = []  # (role_order, did, ch, highlight_fn, reset_fn)
 
-        def make_card(cx, cy, did, title, sub, ch="LR"):
+        def make_card(cx, cy, did, title, sub, ch="LR", order=0):
             w, h = 156, 54
             rect = canvas.create_rectangle(cx - w//2, cy - h//2, cx + w//2, cy + h//2,
                                            fill="#313244", outline="#89b4fa", width=2)
             t1 = canvas.create_text(cx, cy - 10, text=title, fill="#cdd6f4", font=("Consolas", 9, "bold"))
             t2 = canvas.create_text(cx, cy + 10, text=sub, fill="#a6adc8", font=("Consolas", 8))
 
+            def _hl():
+                if canvas.winfo_exists():
+                    canvas.itemconfig(rect, fill="#a6e3a1", outline="#ffffff")
+                    canvas.itemconfig(t1, fill="#11111b"); canvas.itemconfig(t2, fill="#11111b")
+
+            def _rst():
+                if canvas.winfo_exists():
+                    canvas.itemconfig(rect, fill="#313244", outline="#89b4fa")
+                    canvas.itemconfig(t1, fill="#cdd6f4"); canvas.itemconfig(t2, fill="#a6adc8")
+
             def on_click(_e):
-                canvas.itemconfig(rect, fill="#a6e3a1", outline="#ffffff")
-                canvas.itemconfig(t1, fill="#11111b"); canvas.itemconfig(t2, fill="#11111b")
-                def _rst():
-                    if canvas.winfo_exists():
-                        canvas.itemconfig(rect, fill="#313244", outline="#89b4fa")
-                        canvas.itemconfig(t1, fill="#cdd6f4"); canvas.itemconfig(t2, fill="#a6adc8")
+                _hl()
                 self._play_single_device(did, channel=ch, on_done=_rst)
 
             for item in (rect, t1, t2):
                 canvas.tag_bind(item, "<Button-1>", on_click)
+            cards.append((order, did, ch, _hl, _rst))
 
+        order_map = {"Front L/R": 0, "Center": 1, "Rear L/R": 2, "Off": 3}
         for d in self._active_devices():
             role = d["role_var"].get()
             pct = int(d["vol_var"].get())
             nm = d["name"][:18]
+            base_ord = order_map.get(role, 3) * 10
             if role in ("Front L/R", "Rear L/R") and used[role] == 0:
-                for (cx, cy), s in zip(role_slots[role], ("L", "R")):
-                    make_card(cx, cy, d["id"], f"{nm} ({s})", f"{role} | {pct}%", ch=s)
+                for idx_s, ((cx, cy), s) in enumerate(zip(role_slots[role], ("L", "R"))):
+                    make_card(cx, cy, d["id"], f"{nm} ({s})", f"{role} | {pct}%", ch=s, order=base_ord + idx_s)
                 used[role] += 1
             else:
                 pts = role_slots.get(role, [(280, 395)])
                 cx, cy = pts[min(used[role], len(pts) - 1)]
-                make_card(cx, cy, d["id"], nm, f"{role} | {pct}%", ch="LR")
+                make_card(cx, cy, d["id"], nm, f"{role} | {pct}%", ch="LR", order=base_ord + used[role])
                 used[role] += 1
+
+        cards.sort(key=lambda x: x[0])
+
+        def run_sweep():
+            if sweep_btn.cget("text").startswith("■"):
+                sweep_stop[0] = True
+                return
+            sweep_stop[0] = False
+            sweep_btn.configure(text="■ Stop Sweep", bg="#f38ba8")
+
+            def _step(idx):
+                if sweep_stop[0] or not win.winfo_exists() or idx >= len(cards):
+                    if win.winfo_exists():
+                        sweep_btn.configure(text="▶ Auto-Test All", bg="#f9e2af")
+                    return
+                _ord, did, ch, hl_fn, rst_fn = cards[idx]
+                hl_fn()
+                def _next():
+                    rst_fn()
+                    if win.winfo_exists() and not sweep_stop[0]:
+                        win.after(200, lambda: _step(idx + 1))
+                    elif win.winfo_exists():
+                        sweep_btn.configure(text="▶ Auto-Test All", bg="#f9e2af")
+                self._play_single_device(did, channel=ch, on_done=_next)
+
+            _step(0)
+
+        sweep_btn.configure(command=run_sweep)
+        win.protocol("WM_DELETE_WINDOW", lambda: (sweep_stop.__setitem__(0, True), win.destroy()))
 
     def _show_qr(self, dev):
         url = f"http://{get_lan_ip()}:8765/?id={dev['id']}"
