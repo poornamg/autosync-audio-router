@@ -56,7 +56,12 @@ Windows Default Audio (4ch / 5.1) ──▶ CABLE Input (VB-Audio Virtual Cable 
    ```powershell
    python audio_router.py
    ```
-4. *(Optional)* Generate the 24-second 5.1 surround test video (`surround_test_5.1.mkv`):
+4. **Sync Audio with Video (Lip-Sync in Your Media Player):**
+   - Look at the calibrated **Sync Delay (`ms`)** on **Step 4 (Live Mixer)** of `audio_router.py` (for example, `250.0 ms`).
+   - Add that exact amount as a **negative audio delay** (e.g., **`-250 ms`**) inside your media player so audio fires earlier and matches the video on screen:
+     - **PotPlayer:** Press `Shift + ,` / `Shift + .` (or `F5 → Audio → Sync`) and set **`-250 ms`**.
+     - **VLC:** Press `J` / `K` (or **Tools → Track Synchronization → Audio track synchronization**) and set **`-0.250 s`**.
+5. *(Optional)* Generate the 24-second 5.1 surround test video (`surround_test_5.1.mkv`):
    ```powershell
    python generate_test_video.py
    ```
