@@ -359,13 +359,13 @@ MOBILE_HTML = """<!DOCTYPE html>
   <h2 id="title">Wi-Fi Surround Speaker</h2>
   <select id="dev"></select>
   <select id="mode">
-    <option value="native">Mode: Background-Safe Stream (Screen-Off OK)</option>
-    <option value="ws">Mode: Ultra-Low-Latency WebAudio</option>
+    <option value="ws">Low Latency (~50ms WebAudio)</option>
+    <option value="native">Background-Safe (~1s delay, Native)</option>
   </select>
   <button id="btn" onclick="toggle()">Tap to Connect Speaker</button>
 
   <div class="volbox">
-    <label for="vol">Speaker Volume: <span id="volTxt">100%</span></label>
+    <label for="vol">Browser Gain: <span id="volTxt">100%</span> (Use phone buttons for system vol)</label>
     <input id="vol" type="range" min="0" max="150" value="100" oninput="setVol(this.value)">
   </div>
 
@@ -1827,16 +1827,18 @@ class App(tk.Tk):
                 d = self._devices.get(did)
                 if not d:
                     return
-                tone = make_tone(880, 0.45, amp=0.65)
+                tone = make_tone(880, 0.40, amp=0.55)
                 if channel == "L":
                     tone[:, 1] = 0.0
                 elif channel == "R":
                     tone[:, 0] = 0.0
+                # Append silent tail so Bluetooth codec flushes cleanly without popping/distorting
+                tone_padded = np.vstack([tone, silence(int(SR * 0.25), channels=2)])
                 gain = float(d["vol_var"].get()) / 100.0
                 if d["kind"] == "wifi":
                     if self._wifi_srv.client_count(did) > 0:
                         self._log_line(f"🔊 Solo: {d['name']} [{channel}] ({int(gain*100)}%)")
-                        self._wifi_srv.push_pcm(did, tone * gain)
+                        self._wifi_srv.push_pcm(did, tone_padded * gain)
                         time.sleep(0.5)
                     else:
                         self._log_line(f"✗ {d['name']} is not connected.")
@@ -1846,7 +1848,8 @@ class App(tk.Tk):
                     if live and live["sd_idx"] is not None:
                         self._log_line(f"🔊 Solo: {d['name'][:24]} [{channel}] ({int(gain*100)}%)")
                         with sd.OutputStream(device=live["sd_idx"], samplerate=SR, channels=2, dtype="float32") as spk:
-                            spk.write(tone * gain)
+                            spk.write(tone_padded * gain)
+                            time.sleep(0.15)
             except Exception as exc:
                 self._log_line(f"  Solo test error: {exc}")
             finally:
